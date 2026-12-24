@@ -1,6 +1,6 @@
 import { useState } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
-import { Plus, Upload, Download } from 'lucide-react';
+import { AlertTriangle, Plus, Upload, Download, X } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import { ListRow } from '../../animation/ListRow';
 import * as anim from '../../animation/tokens';
@@ -10,6 +10,7 @@ import { CancelButton, PrimaryButton } from '../common/DialogButtons';
 import { referenceWarning } from '../common/referenceWarning';
 import { useIRStore } from '../../store/irStore';
 import { getProtocolDisplayName } from '../../data/protocols';
+import type { AmbiguousReferenceWarning, ProxyNode } from '../../core/ir';
 import {
   createDefaultProxyByType,
   dependentsOfOutbound,
@@ -39,7 +40,6 @@ import {
 export function ProxyList() {
   const { t } = useTranslation();
   const proxies = useIRStore((state) => state.ir.proxies);
-  const addProxy = useIRStore((state) => state.addProxy);
   const removeProxy = useIRStore((state) => state.removeProxy);
   const reorderProxies = useIRStore((state) => state.reorderProxies);
   // Read only to work out what a delete would leave dangling.
@@ -49,10 +49,12 @@ export function ProxyList() {
   const proxyProviders = useIRStore((state) => state.ir.proxyProviders);
 
   const [editingProxyId, setEditingProxyId] = useState<string | null>(null);
+  const [creatingProxy, setCreatingProxy] = useState<ProxyNode | null>(null);
   const [isCreating, setIsCreating] = useState(false);
   const [selectedProtocol, setSelectedProtocol] = useState<string>('vless');
   const [isImportModalOpen, setIsImportModalOpen] = useState(false);
   const [isSubscriptionModalOpen, setIsSubscriptionModalOpen] = useState(false);
+  const [renameWarnings, setRenameWarnings] = useState<AmbiguousReferenceWarning[]>([]);
   // One dialog for the whole list rather than one per row: only a single
   // deletion can be pending at a time, so the id being asked about lives here.
   const [pendingDelete, setPendingDelete] = useState<string | null>(null);
@@ -83,9 +85,16 @@ export function ProxyList() {
 
   const handleCreate = () => {
     const newProxy = createDefaultProxyByType(selectedProtocol);
-    addProxy(newProxy);
+    const baseName = newProxy.name;
+    let candidate = baseName;
+    let suffix = 2;
+    while (nameResolvesIn(proxies, proxyGroups, candidate)) {
+      candidate = `${baseName} ${suffix}`;
+      suffix += 1;
+    }
+    newProxy.name = candidate;
     setIsCreating(false);
-    setEditingProxyId(newProxy.id);
+    setCreatingProxy(newProxy);
   };
 
   const confirmDelete = () => {
@@ -151,6 +160,40 @@ export function ProxyList() {
           {t('proxy.subscription')}
         </motion.button>
       </div>
+
+      {renameWarnings.length > 0 && (
+        <div
+          role="status"
+          className="mb-4 p-3 rounded-lg border text-xs space-y-1"
+          style={{
+            backgroundColor: 'rgba(245, 158, 11, 0.1)',
+            borderColor: 'rgba(245, 158, 11, 0.35)',
+            color: '#d97706',
+          }}
+        >
+          <div className="flex items-start justify-between gap-2">
+            <div className="flex items-start gap-2 font-medium">
+              <AlertTriangle size={14} className="shrink-0 mt-0.5" />
+              <span>{t('proxy.renameWarning.savedNotice')}</span>
+            </div>
+            <button
+              type="button"
+              onClick={() => setRenameWarnings([])}
+              className="p-0.5 rounded hover:opacity-80"
+              aria-label={t('common.cancel')}
+            >
+              <X size={14} />
+            </button>
+          </div>
+          <ul className="list-disc pl-6 space-y-0.5" style={{ color: 'var(--text-secondary)' }}>
+            {renameWarnings.map((warning) => (
+              <li key={`${warning.kind}:${warning.location}`}>
+                {t(`proxy.renameWarning.kind.${warning.kind}`, { location: warning.location })}
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
 
       <AnimatePresence initial={false}>
         {proxies.length === 0 && (
@@ -243,11 +286,19 @@ export function ProxyList() {
         )}
       </AnimatePresence>
 
-      {/* Edit Modal */}
+      {/* Add / Edit Modal */}
+      {creatingProxy && (
+        <ProxyEditModal
+          proxy={creatingProxy}
+          isNew
+          onClose={() => setCreatingProxy(null)}
+        />
+      )}
       {editingProxy && (
         <ProxyEditModal
           proxy={editingProxy}
           onClose={() => setEditingProxyId(null)}
+          onSavedWarnings={(warnings) => setRenameWarnings(warnings)}
         />
       )}
 

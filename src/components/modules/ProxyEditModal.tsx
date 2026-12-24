@@ -1,40 +1,39 @@
-import { useState } from 'react';
-import { X } from 'lucide-react';
+import { Fragment, useMemo, useState } from 'react';
+import { AlertTriangle, X } from 'lucide-react';
 import { motion } from 'motion/react';
 import { useTranslation } from 'react-i18next';
-import type { ProxyNode } from '../../core/ir';
+import type { AmbiguousReferenceWarning, ProxyNode } from '../../core/ir';
+import { findAmbiguousOutboundReferences, getNestedValue } from '../../core/ir';
+import { deleteNestedValue, isClearedValue, setNestedValue } from '../../core/ir/factory';
 import { useIRStore } from '../../store/irStore';
 import { getProtocolSchema } from '../../schemas/modules/proxies';
 import { groupProxyFieldsBySection, PROXY_SECTION_TITLE_KEYS } from '../../schemas/modules/proxies/sections';
-import { getNestedValue } from '../../core/ir';
-import { deleteNestedValue, isClearedValue, setNestedValue } from '../../core/ir/factory';
 import { ConditionalField } from '../form/ConditionalField';
 import { CancelButton, PrimaryButton } from '../common/DialogButtons';
+import { RegionFlagSelector } from '../common/RegionFlagSelector';
 import * as anim from '../../animation/tokens';
 
 interface ProxyEditModalProps {
   proxy: ProxyNode;
+  isNew?: boolean;
   onClose: () => void;
+  onSavedWarnings?: (warnings: AmbiguousReferenceWarning[]) => void;
 }
 
-export function ProxyEditModal({ proxy, onClose }: ProxyEditModalProps) {
+export function ProxyEditModal({
+  proxy,
+  isNew = false,
+  onClose,
+  onSavedWarnings,
+}: ProxyEditModalProps) {
   const { t } = useTranslation();
-  const updateProxyField = useIRStore((state) => state.updateProxyField);
-  const renameProxy = useIRStore((state) => state.renameProxy);
+  const ir = useIRStore((state) => state.ir);
+  const createProxy = useIRStore((state) => state.createProxy);
+  const saveProxy = useIRStore((state) => state.saveProxy);
 
-  // Every edit lands in a local clone first and only Save writes it through —
-  // the contract every other edit dialog in the app runs on. It used to be a
-  // half-measure here: fields were written per keystroke while only the name
-  // waited, so Cancel could undo your typing but not your rename, and the
-  // footer said "Confirm" because it could promise neither.
-  //
-  // The name still gets special treatment at save time — it is a graph rewrite
-  // (every group, rule and rule provider that mentions this node moves with
-  // it) and it can be refused outright when taken. But it refuses inside the
-  // dialog now, with the reason on it, instead of on close.
-  //
-  // Seeded once at mount: the list mounts a fresh modal per node, and while
-  // this overlay is up nothing else can touch the document under it.
+  // Every edit lands in a local clone first and only Save writes it through in
+  // one atomic store update — so a failed validation or name collision never
+  // leaves partial field edits persisted.
   const [draft, setDraft] = useState<ProxyNode>(() => structuredClone(proxy));
   const [nameError, setNameError] = useState('');
   const [fieldError, setFieldError] = useState('');
@@ -52,6 +51,16 @@ export function ProxyEditModal({ proxy, onClose }: ProxyEditModalProps) {
     : [];
   const basicGroups = groups.filter((group) => group.level === 'basic');
   const advancedGroups = groups.filter((group) => group.level === 'advanced');
+
+  // Preview any unmodeled/ambiguous references when the user is renaming an
+  // existing node so they know before saving which regex/DNS/extension items
+  // will not be blindly rewritten.
+  const pendingRenameWarnings = useMemo(() => {
+    if (isNew) return [];
+    const nextTrimmed = draft.name.trim();
+    if (!nextTrimmed || nextTrimmed === proxy.name) return [];
+    return findAmbiguousOutboundReferences(ir, proxy.name, nextTrimmed);
+  }, [draft.name, ir, isNew, proxy.name]);
 
   const handleFieldChange = (fieldKey: string, value: any) => {
     setDraft((prev) => {
@@ -119,32 +128,21 @@ export function ProxyEditModal({ proxy, onClose }: ProxyEditModalProps) {
     }
     setFieldError('');
 
-    // Fields first, then the name: the rename rewrites every reference to this
-    // node, so it should run once over the final content rather than race the
-    // field writes.
-    for (const field of schema ?? []) {
-      if (field.fieldKey === 'name') continue;
-      const before = getNestedValue(proxy, field.fieldKey);
-      const after = getNestedValue(draft, field.fieldKey);
-      if (JSON.stringify(before) !== JSON.stringify(after)) {
-        updateProxyField(proxy.id, field.fieldKey, after);
-      }
+    const result = isNew ? createProxy(draft) : saveProxy(proxy.id, draft);
+    if (!result.ok) {
+      setNameError(
+        result.reason === 'empty'
+          ? t('proxy.validation.nameRequired')
+          : result.reason === 'reserved'
+            ? t('proxy.validation.reservedName', { name: draft.name.trim() })
+            : t('proxy.validation.duplicateName', { name: draft.name.trim() })
+      );
+      return;
     }
 
-    if (draft.name.trim() !== proxy.name) {
-      const result = renameProxy(proxy.id, draft.name);
-      if (!result.ok) {
-        setNameError(
-          result.reason === 'empty'
-            ? t('proxy.validation.nameRequired')
-            : result.reason === 'reserved'
-              ? t('proxy.validation.reservedName', { name: draft.name.trim() })
-              : t('proxy.validation.duplicateName', { name: draft.name.trim() })
-        );
-        return;
-      }
+    if (result.warnings.length > 0) {
+      onSavedWarnings?.(result.warnings);
     }
-
     onClose();
   };
 
@@ -159,16 +157,18 @@ export function ProxyEditModal({ proxy, onClose }: ProxyEditModalProps) {
           className="flex items-center justify-between p-4 border-b"
           style={{ borderColor: 'var(--border-color)' }}
         >
-          <h3 className="text-lg font-medium" style={{ color: 'var(--text-primary)' }}>
-            {t('proxy.edit')} - {proxy.name}
+          <h3 className="text-lg font-medium truncate" style={{ color: 'var(--text-primary)' }}>
+            {isNew ? t('proxy.add') : `${t('proxy.edit')} - ${proxy.name}`}
           </h3>
           {/* The X cancels, like Escape and the backdrop in every other
               dialog: what was typed here is a draft until Save says otherwise,
               and leaving by any door but Save throws it away. */}
           <button
+            type="button"
             onClick={handleCancel}
             className="p-1 rounded hover:opacity-80"
             style={{ color: 'var(--text-secondary)' }}
+            aria-label={t('common.cancel')}
           >
             <X size={20} />
           </button>
@@ -192,6 +192,29 @@ export function ProxyEditModal({ proxy, onClose }: ProxyEditModalProps) {
               {fieldError}
             </div>
           )}
+          {pendingRenameWarnings.length > 0 && (
+            <div
+              role="status"
+              className="mb-4 p-3 rounded-md border text-xs space-y-1"
+              style={{
+                backgroundColor: 'rgba(245, 158, 11, 0.1)',
+                borderColor: 'rgba(245, 158, 11, 0.35)',
+                color: '#d97706',
+              }}
+            >
+              <div className="flex items-start gap-2 font-medium">
+                <AlertTriangle size={14} className="shrink-0 mt-0.5" />
+                <span>{t('proxy.renameWarning.title')}</span>
+              </div>
+              <ul className="list-disc pl-6 space-y-0.5" style={{ color: 'var(--text-secondary)' }}>
+                {pendingRenameWarnings.map((warning) => (
+                  <li key={`${warning.kind}:${warning.location}`}>
+                    {t(`proxy.renameWarning.kind.${warning.kind}`, { location: warning.location })}
+                  </li>
+                ))}
+              </ul>
+            </div>
+          )}
           {!schema ? (
             <p className="text-sm" style={{ color: 'var(--text-secondary)' }}>
               {t('proxy.unsupportedType', { type: proxy.type })}
@@ -207,13 +230,20 @@ export function ProxyEditModal({ proxy, onClose }: ProxyEditModalProps) {
                     {t(PROXY_SECTION_TITLE_KEYS[group.section])}
                   </legend>
                   {group.fields.map((field) => (
-                    <ConditionalField
-                      key={field.fieldKey}
-                      field={field}
-                      value={getNestedValue(draft, field.fieldKey)}
-                      onChange={(value) => handleFieldChange(field.fieldKey, value)}
-                      allValues={draft}
-                    />
+                    <Fragment key={field.fieldKey}>
+                      <ConditionalField
+                        field={field}
+                        value={getNestedValue(draft, field.fieldKey)}
+                        onChange={(value) => handleFieldChange(field.fieldKey, value)}
+                        allValues={draft}
+                      />
+                      {field.fieldKey === 'name' && (
+                        <RegionFlagSelector
+                          nodeName={draft.name}
+                          onChangeName={(nextName) => handleFieldChange('name', nextName)}
+                        />
+                      )}
+                    </Fragment>
                   ))}
                 </fieldset>
               ))}

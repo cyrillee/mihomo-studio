@@ -1,4 +1,12 @@
-import type { ProxyGroup, ProxyNode, ProxyProvider, Rule, RuleProvider } from './types';
+import type {
+  MihomoIR,
+  NtpConfig,
+  ProxyGroup,
+  ProxyNode,
+  ProxyProvider,
+  Rule,
+  RuleProvider,
+} from './types';
 
 // Everything mihomo resolves by name, handled in one place.
 //
@@ -174,18 +182,21 @@ function downloadingThrough(
 
 // The part of the config that can name an outbound.
 export interface ReferringSlice {
+  proxies?: ProxyNode[];
   proxyGroups: ProxyGroup[];
   rules: Rule[];
   ruleProviders: Record<string, RuleProvider>;
   proxyProviders: Record<string, ProxyProvider>;
+  ntp?: NtpConfig;
 }
 
-// Carries a rename through every reference to the old name.
+// Carries a rename through every exact modeled reference to the old name.
 //
 // Renaming without this is the same defect as deleting without cleanup, only
-// quieter: the node is still there, still working, and every group and rule
-// that named it now points at nothing. Since the references are names and not
-// ids, following the rename is the only way they can survive it.
+// quieter: the node is still there, still working, and every group, dialer
+// chain, provider and rule that named it now points at nothing. Since the
+// references are names and not ids, following the rename is the only way they
+// can survive it.
 //
 // The caller is responsible for refusing a rename onto a name already in use.
 // Applied anyway it would not fail — it would merge: every reference to `from`
@@ -197,16 +208,36 @@ export interface ReferringSlice {
 export function renameOutbound(
   slice: ReferringSlice,
   from: string,
-  to: string
+  to: string,
+  options?: { excludeProxyId?: string }
 ): ReferringSlice {
   if (from === to || !from || !to) return slice;
+
+  let proxiesChanged = false;
+  const proxies = slice.proxies
+    ? slice.proxies.map((proxy) => {
+        if (options?.excludeProxyId && proxy.id === options.excludeProxyId) return proxy;
+        if (proxy.config?.['dialer-proxy'] !== from) return proxy;
+        proxiesChanged = true;
+        return {
+          ...proxy,
+          config: {
+            ...proxy.config,
+            'dialer-proxy': to,
+          },
+        };
+      })
+    : undefined;
 
   let groupsChanged = false;
   const proxyGroups = slice.proxyGroups.map((group) => {
     const members = Array.isArray(group.config.proxies) ? group.config.proxies : [];
     const isMember = members.includes(from);
     const isSelected = group.config['default-selected'] === from;
-    if (!isMember && !isSelected) return group;
+    const isEmptyFallback = group.config['empty-fallback'] === from;
+    const rawGroupConfig = group.config as Record<string, unknown>;
+    const isGroupDialer = rawGroupConfig['dialer-proxy'] === from;
+    if (!isMember && !isSelected && !isEmptyFallback && !isGroupDialer) return group;
 
     groupsChanged = true;
     return {
@@ -217,13 +248,16 @@ export function renameOutbound(
           ? { proxies: members.map((member) => (member === from ? to : member)) }
           : {}),
         ...(isSelected ? { 'default-selected': to } : {}),
+        ...(isEmptyFallback ? { 'empty-fallback': to } : {}),
+        ...(isGroupDialer ? { 'dialer-proxy': to } : {}),
       },
     };
   });
 
   let rulesChanged = false;
   const rules = slice.rules.map((rule) => {
-    if (rule.policy !== from) return rule;
+    // SUB-RULE targets a sub-rule block name rather than a proxy/group outbound.
+    if (rule.type === 'SUB-RULE' || rule.policy !== from) return rule;
     rulesChanged = true;
     return { ...rule, policy: to };
   });
@@ -231,34 +265,237 @@ export function renameOutbound(
   let providersChanged = false;
   const ruleProviders: Record<string, RuleProvider> = {};
   Object.entries(slice.ruleProviders || {}).forEach(([name, provider]) => {
-    if (provider.proxy === from) {
+    const rawProvider = provider as unknown as Record<string, unknown>;
+    const matchesProxy = provider.proxy === from;
+    const matchesDialer = rawProvider['dialer-proxy'] === from;
+    if (matchesProxy || matchesDialer) {
       providersChanged = true;
-      ruleProviders[name] = { ...provider, proxy: to };
+      ruleProviders[name] = {
+        ...provider,
+        ...(matchesProxy ? { proxy: to } : {}),
+        ...(matchesDialer ? { 'dialer-proxy': to } : {}),
+      } as RuleProvider;
     } else {
       ruleProviders[name] = provider;
     }
   });
 
-  // A proxy provider names an outbound the same way, and for the same reason:
-  // it is the thing the subscription is fetched through. Left behind, the
-  // provider keeps working right up until the update, then quietly stops.
+  // A proxy provider can name an outbound in four exact places: `proxy`
+  // (subscription fetch), top-level `dialer-proxy`, `override.dialer-proxy`,
+  // and inline `payload[]['dialer-proxy']`.
   let proxyProvidersChanged = false;
   const proxyProviders: Record<string, ProxyProvider> = {};
   Object.entries(slice.proxyProviders || {}).forEach(([name, provider]) => {
-    if (provider.proxy === from) {
+    const rawProvider = provider as unknown as Record<string, unknown>;
+    const rawOverride = provider.override as Record<string, unknown> | undefined;
+    const matchesProxy = provider.proxy === from;
+    const matchesTopDialer = rawProvider['dialer-proxy'] === from;
+    const matchesOverrideDialer = rawOverride?.['dialer-proxy'] === from;
+
+    let inlinePayloadChanged = false;
+    const nextPayload =
+      provider.type === 'inline' && Array.isArray(provider.payload)
+        ? provider.payload.map((entry) => {
+            if (entry && typeof entry === 'object' && (entry as Record<string, unknown>)['dialer-proxy'] === from) {
+              inlinePayloadChanged = true;
+              return { ...(entry as Record<string, unknown>), 'dialer-proxy': to };
+            }
+            return entry;
+          })
+        : provider.payload;
+
+    if (matchesProxy || matchesTopDialer || matchesOverrideDialer || inlinePayloadChanged) {
       proxyProvidersChanged = true;
-      proxyProviders[name] = { ...provider, proxy: to };
+      proxyProviders[name] = {
+        ...provider,
+        ...(matchesProxy ? { proxy: to } : {}),
+        ...(matchesTopDialer ? { 'dialer-proxy': to } : {}),
+        ...(matchesOverrideDialer
+          ? { override: { ...provider.override, 'dialer-proxy': to } as ProxyProvider['override'] }
+          : {}),
+        ...(inlinePayloadChanged ? { payload: nextPayload } : {}),
+      } as ProxyProvider;
     } else {
       proxyProviders[name] = provider;
     }
   });
 
+  let ntpChanged = false;
+  let ntp = slice.ntp;
+  if (slice.ntp && slice.ntp['dialer-proxy'] === from) {
+    ntpChanged = true;
+    ntp = { ...slice.ntp, 'dialer-proxy': to };
+  }
+
   return {
+    ...(slice.proxies !== undefined ? { proxies: proxiesChanged ? proxies : slice.proxies } : {}),
     proxyGroups: groupsChanged ? proxyGroups : slice.proxyGroups,
     rules: rulesChanged ? rules : slice.rules,
     ruleProviders: providersChanged ? ruleProviders : slice.ruleProviders,
     proxyProviders: proxyProvidersChanged ? proxyProviders : slice.proxyProviders,
+    ...(slice.ntp !== undefined ? { ntp: ntpChanged ? ntp : slice.ntp } : {}),
   };
+}
+
+export interface AmbiguousReferenceWarning {
+  kind:
+    | 'group-filter'
+    | 'provider-filter'
+    | 'dns-proxy-fragment'
+    | 'inline-rule-provider'
+    | 'extension'
+    | 'sub-rule-policy'
+    | 'shared-old-name';
+  location: string;
+}
+
+function dnsEntryMentionsProxyFragment(entry: string, name: string): boolean {
+  const hashIdx = entry.indexOf('#');
+  if (hashIdx === -1) return false;
+  const fragment = entry.slice(hashIdx + 1);
+  const proxyPart = fragment.split('&')[0];
+  if (proxyPart === name) return true;
+  try {
+    return decodeURIComponent(proxyPart) === name;
+  } catch {
+    return false;
+  }
+}
+
+function regexBehaviorChanges(pattern: string, from: string, to?: string): boolean {
+  if (!to || !pattern) return false;
+  try {
+    // Mihomo regexes may begin with Go-style inline case flag `(?i)`.
+    const caseInsensitive = pattern.startsWith('(?i)');
+    const body = caseInsensitive ? pattern.slice(4) : pattern;
+    const re = new RegExp(body, caseInsensitive ? 'i' : '');
+    return re.test(from) !== re.test(to);
+  } catch {
+    return false;
+  }
+}
+
+function extensionContainsExactToken(value: unknown, target: string, depth = 0): boolean {
+  if (depth > 12 || value === null || value === undefined) return false;
+  if (typeof value === 'string') {
+    if (value === target) return true;
+    if (dnsEntryMentionsProxyFragment(value, target)) return true;
+    if (value.includes(',')) {
+      return value.split(',').some((part) => part.trim() === target);
+    }
+    return false;
+  }
+  if (Array.isArray(value)) {
+    return value.some((item) => extensionContainsExactToken(item, target, depth + 1));
+  }
+  if (typeof value === 'object') {
+    return Object.values(value as Record<string, unknown>).some((v) =>
+      extensionContainsExactToken(v, target, depth + 1)
+    );
+  }
+  return false;
+}
+
+/**
+ * Inspects unmodeled or regex-based config locations where renaming `from` to
+ * `to` may leave ambiguous references that MUST NOT be blindly rewritten.
+ */
+export function findAmbiguousOutboundReferences(
+  ir: Pick<MihomoIR, 'proxyGroups' | 'proxyProviders' | 'ruleProviders' | 'rules' | 'dns' | 'extensions'>,
+  from: string,
+  to?: string
+): AmbiguousReferenceWarning[] {
+  if (!from || from === to) return [];
+  const warnings: AmbiguousReferenceWarning[] = [];
+  const seen = new Set<string>();
+  const pushUnique = (kind: AmbiguousReferenceWarning['kind'], location: string) => {
+    const key = `${kind}:${location}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    warnings.push({ kind, location });
+  };
+
+  for (const group of ir.proxyGroups || []) {
+    const filter = group.config.filter;
+    if (
+      filter &&
+      (filter.includes(from) ||
+        (group.config['include-all-proxies'] && regexBehaviorChanges(filter, from, to)))
+    ) {
+      pushUnique('group-filter', `${group.name} (filter)`);
+    }
+    const excludeFilter = group.config['exclude-filter'];
+    if (
+      excludeFilter &&
+      (excludeFilter.includes(from) ||
+        (group.config['include-all-proxies'] && regexBehaviorChanges(excludeFilter, from, to)))
+    ) {
+      pushUnique('group-filter', `${group.name} (exclude-filter)`);
+    }
+  }
+
+  for (const [providerName, provider] of Object.entries(ir.proxyProviders || {})) {
+    if (provider.filter && provider.filter.includes(from)) {
+      pushUnique('provider-filter', `${providerName} (filter)`);
+    }
+    if (provider['exclude-filter'] && provider['exclude-filter'].includes(from)) {
+      pushUnique('provider-filter', `${providerName} (exclude-filter)`);
+    }
+  }
+
+  const dns = ir.dns;
+  if (dns) {
+    const listFields: Array<keyof typeof dns> = [
+      'nameserver',
+      'fallback',
+      'default-nameserver',
+      'proxy-server-nameserver',
+      'direct-nameserver',
+    ];
+    for (const field of listFields) {
+      const entries = dns[field];
+      if (Array.isArray(entries) && entries.some((e) => typeof e === 'string' && dnsEntryMentionsProxyFragment(e, from))) {
+        pushUnique('dns-proxy-fragment', `dns.${String(field)}`);
+      }
+    }
+    if (dns['nameserver-policy'] && typeof dns['nameserver-policy'] === 'object') {
+      for (const [policyKey, policyVal] of Object.entries(dns['nameserver-policy'])) {
+        const list = Array.isArray(policyVal) ? policyVal : [policyVal];
+        if (list.some((e) => typeof e === 'string' && dnsEntryMentionsProxyFragment(e, from))) {
+          pushUnique('dns-proxy-fragment', `dns.nameserver-policy.${policyKey}`);
+        }
+      }
+    }
+  }
+
+  for (const rule of ir.rules || []) {
+    if (rule.type === 'SUB-RULE' && rule.policy === from) {
+      pushUnique('sub-rule-policy', `SUB-RULE (${rule.payload || rule.policy})`);
+    }
+  }
+
+  for (const [providerName, provider] of Object.entries(ir.ruleProviders || {})) {
+    if (provider.type === 'inline' && Array.isArray(provider.payload)) {
+      const mentions = provider.payload.some(
+        (line) =>
+          typeof line === 'string' &&
+          line.split(',').some((part) => part.trim() === from)
+      );
+      if (mentions) {
+        pushUnique('inline-rule-provider', `rule-providers.${providerName}`);
+      }
+    }
+  }
+
+  if (ir.extensions && typeof ir.extensions === 'object') {
+    for (const [extKey, extVal] of Object.entries(ir.extensions)) {
+      if (extensionContainsExactToken(extVal, from)) {
+        pushUnique('extension', `extensions.${extKey}`);
+      }
+    }
+  }
+
+  return warnings;
 }
 
 // ============= Validation =============

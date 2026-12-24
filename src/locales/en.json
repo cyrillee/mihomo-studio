@@ -1006,6 +1006,32 @@
       "duplicateName": "Something else in this config is already named \"{{name}}\". Pick another name.",
       "reservedName": "\"{{name}}\" is one of mihomo's own outbounds. Pick another name."
     },
+    "regionFlag": {
+      "label": "Country / Region Flag Prefix (Optional)",
+      "description": "Applies a standard Unicode regional-indicator flag prefix to the node name only when selected (adds no extra YAML fields). Always displays the ISO code for clarity on Windows.",
+      "none": "No flag (keep name as-is)",
+      "noneOption": "No flag / Clear prefix",
+      "clear": "Clear flag",
+      "preview": "Name preview",
+      "emptyPreview": "(empty)",
+      "isoBadgeTitle": "ISO 3166-1 alpha-2 region code (remains readable on Windows when flag glyphs are unsupported)",
+      "searchPlaceholder": "Search region or ISO code (e.g. HK, Japan, US)…",
+      "clearSearch": "Clear search",
+      "noResults": "No matching country or region"
+    },
+    "renameWarning": {
+      "title": "Rename notice: the following regex or unmodeled references are not auto-rewritten; review after saving:",
+      "savedNotice": "Node renamed and all exact references updated; the following regex or unmodeled references were left untouched:",
+      "kind": {
+        "group-filter": "Proxy group regex filter: {{location}}",
+        "provider-filter": "Proxy provider regex filter: {{location}}",
+        "dns-proxy-fragment": "DNS upstream #proxy fragment: {{location}}",
+        "inline-rule-provider": "Inline rule provider payload: {{location}}",
+        "extension": "Unmodeled top-level extension: {{location}}",
+        "sub-rule-policy": "SUB-RULE target: {{location}}",
+        "shared-old-name": "Old name \"{{location}}\" is still shared by another outbound, so existing references stay with it"
+      }
+    },
     "dial": {
       "interfaceName": {
         "label": "Outbound interface",

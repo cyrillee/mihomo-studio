@@ -1006,6 +1006,32 @@
       "duplicateName": "配置中已有名为「{{name}}」的项，请换一个名称。",
       "reservedName": "「{{name}}」是 mihomo 自带的出站名称，请换一个名称。"
     },
+    "regionFlag": {
+      "label": "国家 / 地区旗帜前缀（可选）",
+      "description": "仅在显式选择时为节点名称添加标准 Unicode 地区旗帜前缀（不新增任何自定义 YAML 字段）；Windows 上同时显示 ISO 代码以便识别。",
+      "none": "无旗帜（保持原名称）",
+      "noneOption": "无旗帜 / 清除前缀",
+      "clear": "清除旗帜",
+      "preview": "名称预览",
+      "emptyPreview": "（空）",
+      "isoBadgeTitle": "ISO 3166-1 二位地区代码（Windows 字体不支持国旗 Emoji 时亦可清晰识别）",
+      "searchPlaceholder": "搜索国家/地区或 ISO 代码（如 HK、日本、US）…",
+      "clearSearch": "清空搜索",
+      "noResults": "未找到匹配的国家或地区"
+    },
+    "renameWarning": {
+      "title": "重命名提示：以下非精确/正则引用不会自动改写，保存后请按需核对：",
+      "savedNotice": "节点已重命名并更新全部精确引用；以下位置存在正则或未建模引用，未自动改写：",
+      "kind": {
+        "group-filter": "策略组筛选正则：{{location}}",
+        "provider-filter": "代理集合筛选正则：{{location}}",
+        "dns-proxy-fragment": "DNS 上游 #代理 后缀：{{location}}",
+        "inline-rule-provider": "内联规则集内容：{{location}}",
+        "extension": "未建模顶层扩展段：{{location}}",
+        "sub-rule-policy": "SUB-RULE 规则目标：{{location}}",
+        "shared-old-name": "原名称「{{location}}」仍被其他节点或策略组共享，已有引用保留给同名项"
+      }
+    },
     "dial": {
       "interfaceName": {
         "label": "出站接口",
