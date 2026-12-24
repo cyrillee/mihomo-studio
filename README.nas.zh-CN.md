@@ -45,11 +45,11 @@
    - `REGISTRY_USERNAME`：私有仓库登录用户名
    - `REGISTRY_PASSWORD`：私有仓库登录密码或访问令牌
    - 若缺失任意一项，工作流在预检阶段会直接中止并明确提示缺少的 Secret 名称（不会输出任何值）。
-2. **手动触发同步（`workflow_dispatch`）**：在 **Actions → Mirror Verified NAS Image to Private Registry → Run workflow** 中填写或确认：
+2. **手动触发同步（仅限 `main` 分支 `workflow_dispatch`）**：在 **Actions → Mirror Verified NAS Image to Private Registry → Run workflow** 中选择 `main` 分支并确认：
    - `source_run_id`：已成功的 `nas-image.yml` 手动运行 ID（当前 `v1.19.35` 默认 `51509129119`）
    - `image_tag`：源运行产出的版本标签（默认 `nas-v1.19.35`）
    - `expected_commit`：源运行对应的 40 位 `main` 提交哈希（默认 `6614bcc90d5807b3763eb002a8dba43c2785d5ad`）
-3. **零重建强校验流程**：工作流仅需只读权限（`contents: read`、`actions: read`），严格校验源运行所属仓库、`nas-image.yml`、`workflow_dispatch`、`completed`/`success`、`main` 分支与预期 commit，随后直接下载该次运行的已验证 tar 产物，核对 `.sha256` 及加载后的 `linux/amd64` 架构、Image ID 与双标签，原样重打标签并推送至 `${REGISTRY_HOST}/cyrillee/mihomo-studio:<image_tag>` 与 `:sha-<前12位SHA>`。PR 触发仅运行脚本单测，绝不读取 Secrets 或推送镜像。
+3. **零重建与防覆盖安全校验**：工作流仅在 `refs/heads/main` 的手动触发下执行同步，且仅需只读权限（`contents: read`、`actions: read`）；会核对 `nas-image.yml` 的 `workflow_id`、仓库、`workflow_dispatch`、`completed`/`success`、`main` 分支、预期 commit、tar `.sha256` 与加载后的 `linux/amd64` Image ID/双标签。推送前会对目标双标签执行 **Fail-Closed 预检**：若目标标签已存在且 config digest 与已验证镜像一致则跳过该标签推送；若目标标签已指向不同镜像，或出现鉴权/网络等非明确不存在错误，则在写入任一标签前直接中止，仅推送确认不存在的目标标签。PR 触发仅运行脚本单测，绝不读取 Secrets 或推送镜像。
 4. **群晖侧使用**：同步完成后，在群晖 `.env` 中设置 `MIHOMO_STUDIO_IMAGE=<你的私有仓库>/cyrillee/mihomo-studio:nas-v1.19.35` 即可通过 `docker-compose.nas.yml` 拉取。
 
 ---
