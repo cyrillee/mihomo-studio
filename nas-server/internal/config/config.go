@@ -25,7 +25,8 @@ const (
 // Config holds all runtime settings for the single-container NAS server.
 // Credentials are strictly loaded from environment variables; no default password exists.
 type Config struct {
-	Port string
+	Port    string
+	SubPort string
 
 	AuthUsername  string
 	AuthPassword  string
@@ -33,7 +34,9 @@ type Config struct {
 	SessionTTL    time.Duration
 	CookieSecure  string // "auto" | "true" | "false"
 
-	StaticDir string
+	StaticDir  string
+	DataDir    string
+	SubBaseURL string
 
 	MihomoBinaryPath      string
 	MihomoGeodataDir      string
@@ -43,6 +46,7 @@ type Config struct {
 	ValidateMaxConcurrency int
 	ValidateRatePerMin     int
 	LoginRatePerMin        int
+	SubRatePerMin          int
 
 	TrustedProxies []netip.Prefix
 	LogLevel       slog.Level
@@ -57,12 +61,19 @@ func Load() (*Config, error) {
 
 	c := &Config{
 		Port:             getEnv("PORT", "8080"),
+		SubPort:          getEnv("SUB_PORT", "8081"),
 		AuthUsername:     strings.TrimSpace(os.Getenv("NAS_AUTH_USERNAME")),
 		AuthPassword:     password,
 		CookieSecure:     strings.ToLower(getEnv("NAS_COOKIE_SECURE", "auto")),
 		StaticDir:        getEnv("NAS_STATIC_DIR", "/srv/www"),
+		DataDir:          getEnv("NAS_DATA_DIR", "/data"),
+		SubBaseURL:       strings.TrimRight(strings.TrimSpace(os.Getenv("NAS_SUB_BASE_URL")), "/"),
 		MihomoBinaryPath: getEnv("MIHOMO_BINARY_PATH", "/usr/local/bin/mihomo"),
 		MihomoGeodataDir: getEnv("MIHOMO_GEODATA_DIR", "/usr/local/share/mihomo"),
+	}
+
+	if c.Port == c.SubPort {
+		return nil, fmt.Errorf("PORT (%s) and SUB_PORT (%s) must be distinct to isolate admin and subscription listeners", c.Port, c.SubPort)
 	}
 
 	if c.CookieSecure != "auto" && c.CookieSecure != "true" && c.CookieSecure != "false" {
@@ -126,6 +137,12 @@ func Load() (*Config, error) {
 		return nil, fmt.Errorf("NAS_LOGIN_RATE_LIMIT must be >= 1")
 	}
 	c.LoginRatePerMin = loginRate
+
+	subRate, err := strconv.Atoi(getEnv("SUB_RATE_LIMIT", "60"))
+	if err != nil || subRate < 1 {
+		return nil, fmt.Errorf("SUB_RATE_LIMIT must be >= 1")
+	}
+	c.SubRatePerMin = subRate
 
 	proxies, err := parseTrustedProxies(os.Getenv("TRUSTED_PROXIES"))
 	if err != nil {

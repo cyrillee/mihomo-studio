@@ -16,6 +16,7 @@ import (
 	"mihomo-studio-nas/internal/config"
 	"mihomo-studio-nas/internal/mihomo"
 	"mihomo-studio-nas/internal/server"
+	"mihomo-studio-nas/internal/substore"
 )
 
 const (
@@ -73,6 +74,11 @@ func run() error {
 	}))
 	slog.SetDefault(logger)
 
+	store, err := substore.Open(cfg.DataDir, cfg.SubBaseURL)
+	if err != nil {
+		return fmt.Errorf("open subscription store: %w", err)
+	}
+
 	runner := mihomo.NewExecRunner(
 		cfg.MihomoBinaryPath,
 		cfg.MihomoGeodataDir,
@@ -87,9 +93,15 @@ func run() error {
 		logger.Info("mihomo binary ready", slog.String("version", version))
 	}
 
-	// Never log NAS_AUTH_PASSWORD or NAS_SESSION_SECRET.
+	// Never log NAS_AUTH_PASSWORD, NAS_SESSION_SECRET, or any subscription token.
+	st := store.Status()
 	logger.Info("nas server starting",
-		slog.String("port", cfg.Port),
+		slog.String("admin_port", cfg.Port),
+		slog.String("sub_port", cfg.SubPort),
+		slog.String("data_dir", cfg.DataDir),
+		slog.Bool("sub_base_url_configured", cfg.SubBaseURL != ""),
+		slog.Bool("sub_published", st.Published),
+		slog.Bool("sub_active", st.Active),
 		slog.Bool("username_required", cfg.AuthUsername != ""),
 		slog.String("cookie_secure", cfg.CookieSecure),
 		slog.Int64("validate_max_bytes", cfg.ValidateMaxBytes),
@@ -97,35 +109,60 @@ func run() error {
 		slog.String("validate_timeout", cfg.MihomoValidateTimeout.String()),
 	)
 
-	srv := &http.Server{
+	adminSrv := &http.Server{
 		Addr:              ":" + cfg.Port,
-		Handler:           server.New(cfg, runner, logger),
+		Handler:           server.New(cfg, runner, store, logger),
 		ReadHeaderTimeout: readHeaderTimeout,
 		ReadTimeout:       readTimeout,
 		WriteTimeout:      config.ServerWriteTimeout,
 		IdleTimeout:       idleTimeout,
 	}
 
-	errCh := make(chan error, 1)
+	subSrv := &http.Server{
+		Addr:              ":" + cfg.SubPort,
+		Handler:           server.NewSubscription(cfg, store, logger),
+		ReadHeaderTimeout: readHeaderTimeout,
+		ReadTimeout:       readTimeout,
+		WriteTimeout:      config.ServerWriteTimeout,
+		IdleTimeout:       idleTimeout,
+	}
+
+	errCh := make(chan error, 2)
 	go func() {
-		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
-			errCh <- fmt.Errorf("listen on :%s: %w", cfg.Port, err)
+		if err := adminSrv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			errCh <- fmt.Errorf("admin listener :%s: %w", cfg.Port, err)
+			return
+		}
+		errCh <- nil
+	}()
+	go func() {
+		if err := subSrv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			errCh <- fmt.Errorf("subscription listener :%s: %w", cfg.SubPort, err)
 			return
 		}
 		errCh <- nil
 	}()
 
+	var serveErr error
 	select {
-	case err := <-errCh:
-		return err
+	case serveErr = <-errCh:
 	case <-ctx.Done():
 	}
 
 	logger.Info("shutting down gracefully")
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
 	defer cancel()
-	if err := srv.Shutdown(shutdownCtx); err != nil {
-		return fmt.Errorf("graceful shutdown: %w", err)
+
+	adminErr := adminSrv.Shutdown(shutdownCtx)
+	subErr := subSrv.Shutdown(shutdownCtx)
+	if serveErr != nil {
+		return serveErr
+	}
+	if adminErr != nil {
+		return fmt.Errorf("admin graceful shutdown: %w", adminErr)
+	}
+	if subErr != nil {
+		return fmt.Errorf("subscription graceful shutdown: %w", subErr)
 	}
 	return nil
 }

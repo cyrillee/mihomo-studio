@@ -23,6 +23,7 @@ import (
 	"mihomo-studio-nas/internal/geosite"
 	"mihomo-studio-nas/internal/mihomo"
 	"mihomo-studio-nas/internal/ratelimit"
+	"mihomo-studio-nas/internal/substore"
 )
 
 type errorBody struct {
@@ -35,19 +36,22 @@ type errorDetail struct {
 	RequestID string `json:"request_id,omitempty"`
 }
 
-// Server serves both the built Mihomo Studio SPA and the same-origin NAS API.
+// Server holds shared dependencies for both the Admin HTTP listener and the
+// isolated Subscription-Only HTTP listener.
 type Server struct {
 	cfg             *config.Config
 	logger          *slog.Logger
 	auth            *auth.Manager
 	runner          mihomo.Runner
+	store           *substore.Store
 	loginLimiter    *ratelimit.Limiter
 	validateLimiter *ratelimit.Limiter
+	subLimiter      *ratelimit.Limiter
 	staticDir       string
 }
 
-func New(cfg *config.Config, runner mihomo.Runner, logger *slog.Logger) http.Handler {
-	s := &Server{
+func newServer(cfg *config.Config, runner mihomo.Runner, store *substore.Store, logger *slog.Logger) *Server {
+	return &Server{
 		cfg:    cfg,
 		logger: logger,
 		auth: auth.NewManager(
@@ -58,10 +62,19 @@ func New(cfg *config.Config, runner mihomo.Runner, logger *slog.Logger) http.Han
 			cfg.CookieSecure,
 		),
 		runner:          runner,
+		store:           store,
 		loginLimiter:    ratelimit.New(cfg.LoginRatePerMin, time.Minute),
 		validateLimiter: ratelimit.New(cfg.ValidateRatePerMin, time.Minute),
+		subLimiter:      ratelimit.New(cfg.SubRatePerMin, time.Minute),
 		staticDir:       cfg.StaticDir,
 	}
+}
+
+// New builds the Admin HTTP handler (UI, local auth gate, validation, and
+// authenticated subscription publishing/management). It never serves public
+// subscription downloads.
+func New(cfg *config.Config, runner mihomo.Runner, store *substore.Store, logger *slog.Logger) http.Handler {
+	s := newServer(cfg, runner, store, logger)
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("/healthz", s.handleHealthz)
@@ -72,10 +85,32 @@ func New(cfg *config.Config, runner mihomo.Runner, logger *slog.Logger) http.Han
 	mux.HandleFunc("/api/v1/mihomo/validate", s.requireAPIAuth(s.handleMihomoValidate))
 	mux.HandleFunc("/api/v1/mihomo/version", s.requireAPIAuth(s.handleMihomoVersion))
 	mux.HandleFunc("/api/v1/geosite", s.requireAPIAuth(s.handleGeosite))
+	mux.HandleFunc("/api/v1/local-sub", s.requireAPIAuth(s.handleLocalSubStatus))
+	mux.HandleFunc("/api/v1/local-sub/publish", s.requireAPIAuth(s.handleLocalSubPublish))
+	mux.HandleFunc("/api/v1/local-sub/rotate", s.requireAPIAuth(s.handleLocalSubRotate))
+	mux.HandleFunc("/api/v1/local-sub/revoke", s.requireAPIAuth(s.handleLocalSubRevoke))
 	mux.HandleFunc("/api/", s.handleAPINotFound)
 	mux.HandleFunc("/", s.handleStaticSPA)
 
-	return s.withMiddleware(mux)
+	return s.withMiddleware("admin", mux)
+}
+
+// NewSubscription builds the isolated Subscription-Only HTTP handler bound to
+// SUB_PORT. It serves ONLY `GET/HEAD /sub/<token>` for Clash/OpenClash/Stash
+// clients without admin login, and rejects every admin UI, API, or other path
+// (including bare `/sub`) with 404.
+func NewSubscription(cfg *config.Config, store *substore.Store, logger *slog.Logger) http.Handler {
+	s := newServer(cfg, nil, store, logger)
+
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.URL.Path, "/sub/") {
+			s.handleSubscriptionDownload(w, r)
+			return
+		}
+		s.handleSubscriptionNotFound(w, r)
+	})
+
+	return s.withMiddleware("subscription", handler)
 }
 
 type statusRecorder struct {
@@ -98,24 +133,39 @@ func (sr *statusRecorder) Write(p []byte) (int, error) {
 	return n, err
 }
 
-func (s *Server) withMiddleware(next http.Handler) http.Handler {
+func redactLogPath(p string) string {
+	if strings.HasPrefix(p, "/sub/") {
+		return "/sub/<redacted>"
+	}
+	return p
+}
+
+func (s *Server) withMiddleware(listenerName string, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		start := time.Now()
 		reqID := newRequestID()
 		w.Header().Set("X-Request-ID", reqID)
-		setSecurityHeaders(w)
+		setSecurityHeaders(w, listenerName)
 
 		sr := &statusRecorder{ResponseWriter: w, status: http.StatusOK}
 		defer func() {
 			if rec := recover(); rec != nil {
-				s.logger.Error("panic recovered", slog.String("request_id", reqID))
-				writeError(sr, reqID, http.StatusInternalServerError, "internal_error", "internal server error")
+				s.logger.Error("panic recovered",
+					slog.String("listener", listenerName),
+					slog.String("request_id", reqID),
+				)
+				if listenerName == "subscription" {
+					http.Error(sr, "internal server error", http.StatusInternalServerError)
+				} else {
+					writeError(sr, reqID, http.StatusInternalServerError, "internal_error", "internal server error")
+				}
 			}
-			// Never log query strings, request bodies, cookies, or credentials.
+			// Never log query strings, subscription tokens, request bodies, cookies, or credentials.
 			s.logger.Info("http_request",
+				slog.String("listener", listenerName),
 				slog.String("request_id", reqID),
 				slog.String("method", r.Method),
-				slog.String("path", r.URL.Path),
+				slog.String("path", redactLogPath(r.URL.Path)),
 				slog.Int("status", sr.status),
 				slog.Int("bytes", sr.bytes),
 				slog.Int64("duration_ms", time.Since(start).Milliseconds()),
@@ -127,10 +177,14 @@ func (s *Server) withMiddleware(next http.Handler) http.Handler {
 	})
 }
 
-func setSecurityHeaders(w http.ResponseWriter) {
+func setSecurityHeaders(w http.ResponseWriter, listenerName string) {
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("X-Frame-Options", "DENY")
-	w.Header().Set("Referrer-Policy", "strict-origin-when-cross-origin")
+	if listenerName == "subscription" {
+		w.Header().Set("Referrer-Policy", "no-referrer")
+	} else {
+		w.Header().Set("Referrer-Policy", "strict-origin-when-cross-origin")
+	}
 }
 
 func (s *Server) handleHealthz(w http.ResponseWriter, r *http.Request) {
@@ -261,6 +315,30 @@ type validateRequest struct {
 	Config *string `json:"config"`
 }
 
+func (s *Server) decodeConfigBody(w http.ResponseWriter, r *http.Request, reqID string) ([]byte, bool) {
+	r.Body = http.MaxBytesReader(w, r.Body, s.cfg.ValidateMaxBytes)
+	var req validateRequest
+	dec := json.NewDecoder(r.Body)
+	if err := dec.Decode(&req); err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			writeError(w, reqID, http.StatusRequestEntityTooLarge, "bad_request", "config payload exceeds size limit")
+			return nil, false
+		}
+		writeError(w, reqID, http.StatusBadRequest, "bad_request", "invalid JSON body")
+		return nil, false
+	}
+	if err := dec.Decode(&struct{}{}); err != io.EOF {
+		writeError(w, reqID, http.StatusBadRequest, "bad_request", "unexpected trailing JSON data")
+		return nil, false
+	}
+	if req.Config == nil || strings.TrimSpace(*req.Config) == "" {
+		writeError(w, reqID, http.StatusBadRequest, "bad_request", "config must not be empty")
+		return nil, false
+	}
+	return []byte(*req.Config), true
+}
+
 func (s *Server) handleMihomoValidate(w http.ResponseWriter, r *http.Request) {
 	reqID := w.Header().Get("X-Request-ID")
 	if r.Method != http.MethodPost {
@@ -273,28 +351,12 @@ func (s *Server) handleMihomoValidate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	r.Body = http.MaxBytesReader(w, r.Body, s.cfg.ValidateMaxBytes)
-	var req validateRequest
-	dec := json.NewDecoder(r.Body)
-	if err := dec.Decode(&req); err != nil {
-		var maxErr *http.MaxBytesError
-		if errors.As(err, &maxErr) {
-			writeError(w, reqID, http.StatusRequestEntityTooLarge, "bad_request", "config payload exceeds size limit")
-			return
-		}
-		writeError(w, reqID, http.StatusBadRequest, "bad_request", "invalid JSON body")
-		return
-	}
-	if err := dec.Decode(&struct{}{}); err != io.EOF {
-		writeError(w, reqID, http.StatusBadRequest, "bad_request", "unexpected trailing JSON data")
-		return
-	}
-	if req.Config == nil || strings.TrimSpace(*req.Config) == "" {
-		writeError(w, reqID, http.StatusBadRequest, "bad_request", "config must not be empty")
+	cfgBytes, ok := s.decodeConfigBody(w, r, reqID)
+	if !ok {
 		return
 	}
 
-	result, err := s.runner.Validate(r.Context(), []byte(*req.Config))
+	result, err := s.runner.Validate(r.Context(), cfgBytes)
 	if err != nil {
 		if errors.Is(err, mihomo.ErrBinaryMissing) {
 			writeError(w, reqID, http.StatusServiceUnavailable, "unavailable", "mihomo binary is not available on this deployment")
@@ -350,6 +412,210 @@ func (s *Server) handleGeosite(w http.ResponseWriter, r *http.Request) {
 		"names": names,
 		"total": len(names),
 	})
+}
+
+// ---- Authenticated Admin Subscription Management ---------------------------
+
+func (s *Server) handleLocalSubStatus(w http.ResponseWriter, r *http.Request) {
+	reqID := w.Header().Get("X-Request-ID")
+	if r.Method != http.MethodGet {
+		writeError(w, reqID, http.StatusMethodNotAllowed, "method_not_allowed", "method not allowed")
+		return
+	}
+	if s.store == nil {
+		writeError(w, reqID, http.StatusServiceUnavailable, "unavailable", "subscription storage is not configured")
+		return
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	writeJSON(w, http.StatusOK, s.store.Status())
+}
+
+func (s *Server) handleLocalSubPublish(w http.ResponseWriter, r *http.Request) {
+	reqID := w.Header().Get("X-Request-ID")
+	if r.Method != http.MethodPost {
+		writeError(w, reqID, http.StatusMethodNotAllowed, "method_not_allowed", "method not allowed")
+		return
+	}
+	if s.store == nil {
+		writeError(w, reqID, http.StatusServiceUnavailable, "unavailable", "subscription storage is not configured")
+		return
+	}
+	if allowed, retryAfter := s.validateLimiter.Allow(s.clientIP(r)); !allowed {
+		w.Header().Set("Retry-After", strconv.Itoa(int(retryAfter.Seconds())))
+		writeError(w, reqID, http.StatusTooManyRequests, "rate_limited", "publish rate limit exceeded, please retry shortly")
+		return
+	}
+
+	cfgBytes, ok := s.decodeConfigBody(w, r, reqID)
+	if !ok {
+		return
+	}
+
+	// Revalidate the EXACT submitted YAML server-side with real `mihomo -t`
+	// before touching disk. Any failure preserves the previous published YAML.
+	result, err := s.runner.Validate(r.Context(), cfgBytes)
+	if err != nil {
+		if errors.Is(err, mihomo.ErrBinaryMissing) {
+			writeError(w, reqID, http.StatusServiceUnavailable, "unavailable", "mihomo binary is not available; publish refused and previous config preserved")
+			return
+		}
+		if errors.Is(err, mihomo.ErrBusy) {
+			writeError(w, reqID, http.StatusTooManyRequests, "rate_limited", "validator is busy, please try again")
+			return
+		}
+		s.logger.Warn("local_sub_publish_validate_error",
+			slog.String("request_id", reqID),
+			slog.String("reason", mihomo.SanitizeOutput(err.Error(), "")),
+		)
+		writeError(w, reqID, http.StatusServiceUnavailable, "unavailable", "could not complete mihomo -t validation; previous config preserved")
+		return
+	}
+
+	w.Header().Set("Cache-Control", "no-store")
+	if !result.Valid {
+		writeJSON(w, http.StatusUnprocessableEntity, map[string]any{
+			"published":         false,
+			"preservedPrevious": s.store.HasPublished(),
+			"validation":        result,
+			"error": errorDetail{
+				Code:      "validation_failed",
+				Message:   "mihomo -t validation failed; previously published subscription was preserved",
+				RequestID: reqID,
+			},
+		})
+		return
+	}
+
+	status, err := s.store.Publish(cfgBytes)
+	if err != nil {
+		s.logger.Error("local_sub_publish_write_error",
+			slog.String("request_id", reqID),
+			slog.String("reason", mihomo.SanitizeOutput(err.Error(), "")),
+		)
+		writeError(w, reqID, http.StatusInternalServerError, "storage_error", "failed to persist published YAML; previous config preserved")
+		return
+	}
+
+	s.logger.Info("local_sub_published",
+		slog.String("request_id", reqID),
+		slog.Int("revision", status.Revision),
+		slog.Int("size_bytes", status.SizeBytes),
+	)
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"published":    true,
+		"validation":   result,
+		"subscription": status,
+	})
+}
+
+func (s *Server) handleLocalSubRotate(w http.ResponseWriter, r *http.Request) {
+	reqID := w.Header().Get("X-Request-ID")
+	if r.Method != http.MethodPost {
+		writeError(w, reqID, http.StatusMethodNotAllowed, "method_not_allowed", "method not allowed")
+		return
+	}
+	if s.store == nil {
+		writeError(w, reqID, http.StatusServiceUnavailable, "unavailable", "subscription storage is not configured")
+		return
+	}
+	status, err := s.store.Rotate()
+	if err != nil {
+		if errors.Is(err, substore.ErrNotPublished) {
+			writeError(w, reqID, http.StatusConflict, "not_published", "no configuration has been published yet")
+			return
+		}
+		s.logger.Error("local_sub_rotate_error",
+			slog.String("request_id", reqID),
+			slog.String("reason", mihomo.SanitizeOutput(err.Error(), "")),
+		)
+		writeError(w, reqID, http.StatusInternalServerError, "storage_error", "failed to rotate subscription token")
+		return
+	}
+	s.logger.Info("local_sub_rotated", slog.String("request_id", reqID))
+	w.Header().Set("Cache-Control", "no-store")
+	writeJSON(w, http.StatusOK, status)
+}
+
+func (s *Server) handleLocalSubRevoke(w http.ResponseWriter, r *http.Request) {
+	reqID := w.Header().Get("X-Request-ID")
+	if r.Method != http.MethodPost {
+		writeError(w, reqID, http.StatusMethodNotAllowed, "method_not_allowed", "method not allowed")
+		return
+	}
+	if s.store == nil {
+		writeError(w, reqID, http.StatusServiceUnavailable, "unavailable", "subscription storage is not configured")
+		return
+	}
+	status, err := s.store.Revoke()
+	if err != nil {
+		s.logger.Error("local_sub_revoke_error",
+			slog.String("request_id", reqID),
+			slog.String("reason", mihomo.SanitizeOutput(err.Error(), "")),
+		)
+		writeError(w, reqID, http.StatusInternalServerError, "storage_error", "failed to revoke subscription token")
+		return
+	}
+	s.logger.Info("local_sub_revoked", slog.String("request_id", reqID))
+	w.Header().Set("Cache-Control", "no-store")
+	writeJSON(w, http.StatusOK, status)
+}
+
+// ---- Isolated Subscription-Only Listener Handlers --------------------------
+
+func (s *Server) handleSubscriptionNotFound(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+	w.WriteHeader(http.StatusNotFound)
+	if r.Method != http.MethodHead {
+		_, _ = w.Write([]byte("not found\n"))
+	}
+}
+
+func (s *Server) handleSubscriptionDownload(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		w.Header().Set("Cache-Control", "no-store")
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+	if allowed, retryAfter := s.subLimiter.Allow(s.clientIP(r)); !allowed {
+		w.Header().Set("Retry-After", strconv.Itoa(int(retryAfter.Seconds())))
+		w.Header().Set("Cache-Control", "no-store")
+		http.Error(w, "rate limit exceeded", http.StatusTooManyRequests)
+		return
+	}
+
+	token := strings.TrimPrefix(r.URL.Path, "/sub/")
+	if token == "" || strings.Contains(token, "/") || s.store == nil {
+		s.handleSubscriptionNotFound(w, r)
+		return
+	}
+
+	data, sumHex, err := s.store.ReadForToken(token)
+	if err != nil {
+		if errors.Is(err, substore.ErrUnauthorizedToken) {
+			s.handleSubscriptionNotFound(w, r)
+			return
+		}
+		s.logger.Error("local_sub_read_error",
+			slog.String("request_id", w.Header().Get("X-Request-ID")),
+		)
+		w.Header().Set("Cache-Control", "no-store")
+		http.Error(w, "service unavailable", http.StatusServiceUnavailable)
+		return
+	}
+
+	w.Header().Set("Content-Type", "application/yaml; charset=utf-8")
+	w.Header().Set("Content-Disposition", `inline; filename="config.yaml"`)
+	w.Header().Set("Cache-Control", "no-store")
+	if sumHex != "" {
+		w.Header().Set("ETag", `"`+sumHex+`"`)
+	}
+	w.Header().Set("Content-Length", strconv.Itoa(len(data)))
+	w.WriteHeader(http.StatusOK)
+	if r.Method != http.MethodHead {
+		_, _ = w.Write(data)
+	}
 }
 
 func (s *Server) handleAPINotFound(w http.ResponseWriter, r *http.Request) {

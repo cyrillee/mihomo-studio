@@ -1,14 +1,17 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { motion } from 'motion/react';
-import { Copy, Download, Check, FileUp } from 'lucide-react';
+import { Copy, Download, Check, FileUp, UploadCloud } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import Editor from '@monaco-editor/react';
 import { IconSwap } from '../../animation/IconSwap';
 import { Select } from '../common/Select';
 import * as anim from '../../animation/tokens';
+import { IS_LOCAL_MODE } from '../../config/mode';
+import { fetchLocalSubStatus } from '../../api/localSub';
 import { useExporter, useCopyConfig, useDownloadConfig } from '../../hooks/useExporter';
 import { useUIStore } from '../../store/uiStore';
 import { YAMLImportModal } from '../modules/YAMLImportModal';
+import { LocalPublishModal } from '../common/LocalPublishModal';
 import {
   MihomoValidateButton,
   MihomoValidationPanel,
@@ -28,7 +31,20 @@ export function EditorPane() {
 
   const [copied, setCopied] = useState(false);
   const [isYAMLImportModalOpen, setIsYAMLImportModalOpen] = useState(false);
+  const [isPublishModalOpen, setIsPublishModalOpen] = useState(false);
+  const [subActive, setSubActive] = useState(false);
   const kernelValidation = useMihomoKernelValidation(exportFormat === 'mihomo');
+
+  useEffect(() => {
+    if (!IS_LOCAL_MODE) return;
+    let cancelled = false;
+    void fetchLocalSubStatus().then((st) => {
+      if (!cancelled && st) setSubActive(st.active);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   const handleCopy = async () => {
     const success = await copyConfig();
@@ -83,6 +99,31 @@ export function EditorPane() {
               running={kernelValidation.state.phase === 'running'}
               onClick={handleValidate}
             />
+          )}
+          {IS_LOCAL_MODE && exportFormat === 'mihomo' && (
+            <motion.button
+              type="button"
+              onClick={() => setIsPublishModalOpen(true)}
+              className="flex items-center gap-2 px-3 py-1.5 rounded text-sm font-medium"
+              style={{
+                backgroundColor: 'var(--bg-tertiary)',
+                color: 'var(--text-primary)',
+              }}
+              whileHover={{ scale: 1.04, opacity: 0.9 }}
+              whileTap={{ scale: 0.96 }}
+              transition={{ duration: anim.DURATION.fast, ease: anim.EASE_OUT }}
+              title={t('nas.publish.buttonTitle')}
+            >
+              <UploadCloud size={16} />
+              <span>{t('nas.publish.button')}</span>
+              {subActive && (
+                <span
+                  className="w-2 h-2 rounded-full shrink-0"
+                  style={{ backgroundColor: '#16a34a' }}
+                  aria-hidden="true"
+                />
+              )}
+            </motion.button>
           )}
           <motion.button
             onClick={() => setIsYAMLImportModalOpen(true)}
@@ -164,6 +205,16 @@ export function EditorPane() {
         isOpen={isYAMLImportModalOpen}
         onClose={() => setIsYAMLImportModalOpen(false)}
       />
+
+      {IS_LOCAL_MODE && (
+        <LocalPublishModal
+          isOpen={isPublishModalOpen}
+          onClose={() => setIsPublishModalOpen(false)}
+          currentConfig={output}
+          kernelVersion={kernelValidation.version}
+          onStatusChange={(st) => setSubActive(Boolean(st?.active))}
+        />
+      )}
     </div>
   );
 }

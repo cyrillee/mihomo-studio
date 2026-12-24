@@ -51,7 +51,8 @@ ARG MIHOMO_FLAVOR
 ARG GEODATA_TAG
 
 RUN apk add --no-cache ca-certificates curl gzip coreutils \
- && mkdir -p /out/bin /out/geodata \
+ && mkdir -p /out/bin /out/geodata /out/data \
+ && chmod 0700 /out/data \
  && curl -fsSL --retry 5 --retry-delay 5 --retry-all-errors \
       "https://github.com/MetaCubeX/mihomo/releases/download/${MIHOMO_VERSION}/mihomo-${MIHOMO_FLAVOR}-${MIHOMO_VERSION}.gz" \
       -o /tmp/mihomo.gz \
@@ -84,27 +85,36 @@ FROM --platform=linux/amd64 gcr.io/distroless/static-debian12:nonroot
 ARG MIHOMO_VERSION
 
 LABEL org.opencontainers.image.title="Mihomo Studio (NAS Local Editor)" \
-      org.opencontainers.image.description="Single-container Mihomo visual config editor with real mihomo -t validation for linux/amd64 NAS" \
+      org.opencontainers.image.description="Single-container Mihomo visual config editor with real mihomo -t validation and isolated subscription publishing for linux/amd64 NAS" \
       org.opencontainers.image.licenses="MIT" \
       org.opencontainers.image.mihomo_version="${MIHOMO_VERSION}"
 
 COPY --from=server-build /out/nas-server /usr/local/bin/nas-server
 COPY --from=mihomo-assets /out/bin/mihomo /usr/local/bin/mihomo
 COPY --from=mihomo-assets /out/geodata/ /usr/local/share/mihomo/
+COPY --from=mihomo-assets --chown=65532:65532 /out/data/ /data/
 COPY --from=web-build /app/dist/ /srv/www/
 
 # Non-secret defaults only. NAS_AUTH_PASSWORD MUST be supplied at runtime via env.
 ENV PORT="8080" \
+    SUB_PORT="8081" \
     NAS_STATIC_DIR="/srv/www" \
+    NAS_DATA_DIR="/data" \
+    NAS_SUB_BASE_URL="" \
     MIHOMO_BINARY_PATH="/usr/local/bin/mihomo" \
     MIHOMO_GEODATA_DIR="/usr/local/share/mihomo" \
     MIHOMO_VALIDATE_TIMEOUT="10s" \
     NAS_VALIDATE_MAX_BYTES="2097152" \
-    NAS_VALIDATE_MAX_CONCURRENCY="2"
+    NAS_VALIDATE_MAX_CONCURRENCY="2" \
+    SUB_RATE_LIMIT="60"
 
 USER nonroot:nonroot
 
-EXPOSE 8080
+VOLUME ["/data"]
+
+# 8080: Admin UI & authenticated API
+# 8081: Isolated subscription-only download listener (/sub/<token> only)
+EXPOSE 8080 8081
 
 HEALTHCHECK --interval=30s --timeout=3s --start-period=5s --retries=3 \
   CMD ["/usr/local/bin/nas-server", "-healthcheck"]

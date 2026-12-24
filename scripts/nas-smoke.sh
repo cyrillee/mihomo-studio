@@ -1,67 +1,83 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Real-container smoke test for Mihomo Studio NAS single-container image.
+# Real-container smoke test for Mihomo Studio NAS single-container image
+# (Phase 1: auth + real mihomo v1.19.35 validation; Phase 2: direct publish + isolated subscription port + persistence).
 # Usage: bash scripts/nas-smoke.sh <docker-image-ref>
 
 IMAGE="${1:-mihomo-studio-nas:smoke}"
 CONTAINER="mihomo-studio-nas-smoke-$$"
 HOST_PORT="${SMOKE_PORT:-18089}"
+SUB_HOST_PORT="${SMOKE_SUB_PORT:-18090}"
 TEST_PW="Smoke-Test-Pass-$(date +%s)-$$"
+SUB_BASE_URL="https://sub.example.test:8443"
 COOKIE_JAR="$(mktemp)"
+DATA_DIR="$(mktemp -d)"
+# Allow distroless nonroot (uid 65532) to write inside temporary test mount.
+chmod 0777 "$DATA_DIR"
+LOG_CAPTURE="$(mktemp)"
 
 cleanup() {
   docker rm -f "$CONTAINER" >/dev/null 2>&1 || true
-  rm -f "$COOKIE_JAR"
+  rm -rf "$DATA_DIR"
+  rm -f "$COOKIE_JAR" "$LOG_CAPTURE"
 }
 trap cleanup EXIT
 
-echo "==> [1/8] Verifying container refuses to start without NAS_AUTH_PASSWORD"
+start_container() {
+  docker run -d \
+    --name "$CONTAINER" \
+    --platform linux/amd64 \
+    --read-only \
+    --security-opt no-new-privileges:true \
+    --cap-drop ALL \
+    --tmpfs /tmp:rw,noexec,nosuid,size=64m \
+    -v "${DATA_DIR}:/data" \
+    -p "127.0.0.1:${HOST_PORT}:8080" \
+    -p "127.0.0.1:${SUB_HOST_PORT}:8081" \
+    -e "NAS_AUTH_PASSWORD=${TEST_PW}" \
+    -e "NAS_SUB_BASE_URL=${SUB_BASE_URL}" \
+    "$IMAGE" >/dev/null
+
+  for i in $(seq 1 30); do
+    if curl -fsS "http://127.0.0.1:${HOST_PORT}/healthz" >/dev/null 2>&1; then
+      return 0
+    fi
+    if [ "$i" -eq 30 ]; then
+      echo "ERROR: container did not become healthy" >&2
+      docker logs "$CONTAINER" >&2 || true
+      exit 1
+    fi
+    sleep 1
+  done
+}
+
+BASE="http://127.0.0.1:${HOST_PORT}"
+SUB_BASE="http://127.0.0.1:${SUB_HOST_PORT}"
+
+echo "==> [1/12] Verifying container refuses to start without NAS_AUTH_PASSWORD"
 if docker run --rm --platform linux/amd64 "$IMAGE" >/dev/null 2>&1; then
   echo "ERROR: container started without NAS_AUTH_PASSWORD!" >&2
   exit 1
 fi
 echo "    OK: refused empty password"
 
-echo "==> [2/8] Starting hardened container (read-only, cap-drop ALL, no-new-privileges, tmpfs /tmp)"
-docker run -d \
-  --name "$CONTAINER" \
-  --platform linux/amd64 \
-  --read-only \
-  --security-opt no-new-privileges:true \
-  --cap-drop ALL \
-  --tmpfs /tmp:rw,noexec,nosuid,size=64m \
-  -p "127.0.0.1:${HOST_PORT}:8080" \
-  -e "NAS_AUTH_PASSWORD=${TEST_PW}" \
-  "$IMAGE" >/dev/null
-
-BASE="http://127.0.0.1:${HOST_PORT}"
-
-for i in $(seq 1 30); do
-  if curl -fsS "${BASE}/healthz" >/dev/null 2>&1; then
-    break
-  fi
-  if [ "$i" -eq 30 ]; then
-    echo "ERROR: container did not become healthy" >&2
-    docker logs "$CONTAINER" >&2 || true
-    exit 1
-  fi
-  sleep 1
-done
-
+echo "==> [2/12] Starting hardened dual-port container (read-only, cap-drop ALL, /data mount)"
+start_container
 docker exec "$CONTAINER" /usr/local/bin/nas-server -healthcheck
 echo "    OK: /healthz and -healthcheck passed"
 
-echo "==> [3/8] Verifying unauthenticated page & API protection"
+echo "==> [3/12] Verifying unauthenticated admin page & API protection"
 page_code="$(curl -s -o /dev/null -w '%{http_code}' "${BASE}/")"
 api_code="$(curl -s -o /dev/null -w '%{http_code}' "${BASE}/api/v1/mihomo/version")"
-if [ "$page_code" != "302" ] || [ "$api_code" != "401" ]; then
-  echo "ERROR: expected unauth page=302 api=401, got page=${page_code} api=${api_code}" >&2
+sub_api_code="$(curl -s -o /dev/null -w '%{http_code}' "${BASE}/api/v1/local-sub")"
+if [ "$page_code" != "302" ] || [ "$api_code" != "401" ] || [ "$sub_api_code" != "401" ]; then
+  echo "ERROR: expected unauth page=302 api=401 sub_api=401, got ${page_code}/${api_code}/${sub_api_code}" >&2
   exit 1
 fi
-echo "    OK: page=302 (/login), api=401"
+echo "    OK: unauthenticated admin routes blocked"
 
-echo "==> [4/8] Verifying wrong password rejected & valid login succeeds"
+echo "==> [4/12] Verifying wrong password rejected & valid login succeeds"
 bad_code="$(curl -s -o /dev/null -w '%{http_code}' -X POST \
   -H "Content-Type: application/json" \
   -H "Origin: ${BASE}" \
@@ -88,15 +104,13 @@ geosite_json="$(curl -fsS -b "$COOKIE_JAR" "${BASE}/api/v1/geosite")"
 echo "$geosite_json" | grep -q "category-ads-all"
 echo "    OK: authenticated SPA and DB-free geosite catalog working"
 
-echo "==> [5/8] Verifying real Mihomo version endpoint (pinned v1.19.35)"
+echo "==> [5/12] Verifying real Mihomo version endpoint (pinned v1.19.35)"
 version_json="$(curl -fsS -b "$COOKIE_JAR" "${BASE}/api/v1/mihomo/version")"
 echo "    Version response: ${version_json}"
 echo "$version_json" | grep -q "v1.19.35"
 
-echo "==> [6/8] Verifying valid multi-provider YAML (3 HTTP providers + use/filter + dialer-proxy + DNS/TUN + GEOSITE/GEOIP) passes real mihomo -t"
-VALID_PAYLOAD="$(python3 - <<'PY'
-import json
-cfg = """mixed-port: 7890
+VALID_YAML_V1="$(cat <<'YAML'
+mixed-port: 7890
 mode: rule
 allow-lan: false
 log-level: info
@@ -191,26 +205,55 @@ rules:
   - GEOSITE,cn,DIRECT
   - GEOIP,CN,DIRECT,no-resolve
   - MATCH,PROXY
-"""
-print(json.dumps({"config": cfg}))
-PY
+YAML
 )"
 
+VALID_PAYLOAD="$(python3 -c 'import json,sys; print(json.dumps({"config": sys.stdin.read()}))' <<< "$VALID_YAML_V1")"
+
+echo "==> [6/12] Verifying valid multi-provider YAML passes real mihomo -t"
 valid_resp="$(curl -fsS -b "$COOKIE_JAR" -X POST \
   -H "Content-Type: application/json" \
   -H "Origin: ${BASE}" \
   -d "$VALID_PAYLOAD" \
   "${BASE}/api/v1/mihomo/validate")"
-
 python3 - "$valid_resp" <<'PY'
 import json, sys
 data = json.loads(sys.argv[1])
-assert data.get("valid") is True, f"Expected valid=True, got: {data}"
-assert data.get("exitCode") == 0, f"Expected exitCode=0, got: {data}"
+assert data.get("valid") is True and data.get("exitCode") == 0, f"Unexpected validate result: {data}"
 print(f"    OK: valid YAML passed real mihomo -t in {data.get('durationMs')}ms")
 PY
 
-echo "==> [7/8] Verifying invalid YAML fails real mihomo -t with clear diagnostics and secret redaction"
+echo "==> [7/12] Verifying explicit Publish validates with real mihomo -t & serves exact YAML on isolated subscription port"
+pub_resp="$(curl -fsS -b "$COOKIE_JAR" -X POST \
+  -H "Content-Type: application/json" \
+  -H "Origin: ${BASE}" \
+  -d "$VALID_PAYLOAD" \
+  "${BASE}/api/v1/local-sub/publish")"
+
+TOK1="$(python3 - "$pub_resp" "$SUB_BASE_URL" <<'PY'
+import json, sys
+data = json.loads(sys.argv[1])
+base_url = sys.argv[2]
+assert data.get("published") is True, f"Expected published=True: {data}"
+sub = data["subscription"]
+assert sub["active"] is True and sub["baseUrlConfigured"] is True
+assert sub["url"].startswith(base_url + "/sub/"), f"Unexpected URL: {sub['url']}"
+tok = sub["path"].removeprefix("/sub/")
+assert len(tok) >= 40, f"Token too short: {len(tok)}"
+print(tok)
+PY
+)"
+
+# Download via isolated subscription port WITHOUT admin cookie; verify exact bytes match
+dl_v1="$(curl -fsS "${SUB_BASE}/sub/${TOK1}")"
+python3 - "$VALID_YAML_V1" "$dl_v1" <<'PY'
+import sys
+# curl preserves exact bytes; heredoc command substitution strips trailing newline, compare trimmed-end carefully
+assert sys.argv[2].rstrip("\n") == sys.argv[1].rstrip("\n"), "Downloaded YAML differs from published YAML!"
+print("    OK: subscription port served exact published YAML without admin login")
+PY
+
+echo "==> [8/12] Verifying invalid publish fails real mihomo -t (422), redacts secrets, and preserves previous published YAML"
 INVALID_PAYLOAD="$(python3 - <<'PY'
 import json
 cfg = """mode: not-a-valid-mode
@@ -229,31 +272,108 @@ print(json.dumps({"config": cfg}))
 PY
 )"
 
-invalid_resp="$(curl -fsS -b "$COOKIE_JAR" -X POST \
+inv_body_file="$(mktemp)"
+inv_code="$(curl -s -b "$COOKIE_JAR" -o "$inv_body_file" -w '%{http_code}' -X POST \
   -H "Content-Type: application/json" \
   -H "Origin: ${BASE}" \
   -d "$INVALID_PAYLOAD" \
-  "${BASE}/api/v1/mihomo/validate")"
+  "${BASE}/api/v1/local-sub/publish")"
+inv_body="$(cat "$inv_body_file")"
+rm -f "$inv_body_file"
 
-python3 - "$invalid_resp" <<'PY'
+if [ "$inv_code" != "422" ]; then
+  echo "ERROR: expected invalid publish HTTP 422, got ${inv_code}: ${inv_body}" >&2
+  exit 1
+fi
+python3 - "$inv_body" <<'PY'
 import json, sys
 raw = sys.argv[1]
 data = json.loads(raw)
-assert data.get("valid") is False, f"Expected valid=False, got: {data}"
-assert data.get("exitCode", 0) != 0, f"Expected non-zero exitCode, got: {data}"
-assert len(data.get("diagnostics") or []) >= 1, f"Expected diagnostics, got: {data}"
+assert data.get("published") is False and data.get("preservedPrevious") is True, f"Unexpected 422 payload: {data}"
+assert len(data.get("validation", {}).get("diagnostics") or []) >= 1, f"Missing diagnostics: {data}"
 for secret in ("MUST_NOT_LEAK_TOKEN_XYZ", "MUST_NOT_LEAK_PASS_XYZ"):
-    assert secret not in raw, f"Secret leaked in validation response: {secret}"
-print(f"    OK: invalid YAML rejected with {len(data['diagnostics'])} diagnostic(s): {data['diagnostics'][0]['message']}")
+    assert secret not in raw, f"Secret leaked in error response: {secret}"
+print("    OK: invalid publish rejected with 422, diagnostics present, secrets redacted")
 PY
 
-echo "==> [8/8] Verifying container logs contain no passwords or YAML secrets"
-logs="$(docker logs "$CONTAINER" 2>&1)"
-for secret in "$TEST_PW" "DUMMY_ALPHA_TOKEN_999" "DUMMY_ENTRY_PASSWORD_SECRET" "MUST_NOT_LEAK_TOKEN_XYZ" "MUST_NOT_LEAK_PASS_XYZ"; do
-  if echo "$logs" | grep -Fq "$secret"; then
+dl_after_fail="$(curl -fsS "${SUB_BASE}/sub/${TOK1}")"
+python3 - "$VALID_YAML_V1" "$dl_after_fail" <<'PY'
+import sys
+assert sys.argv[2].rstrip("\n") == sys.argv[1].rstrip("\n"), "Previous published YAML was altered after invalid publish!"
+print("    OK: previous published YAML preserved untouched")
+PY
+
+echo "==> [9/12] Verifying re-publish stability & persistence across container restart"
+VALID_YAML_V2="${VALID_YAML_V1}
+# updated-revision-marker"
+VALID_PAYLOAD_V2="$(python3 -c 'import json,sys; print(json.dumps({"config": sys.stdin.read()}))' <<< "$VALID_YAML_V2")"
+pub_v2_resp="$(curl -fsS -b "$COOKIE_JAR" -X POST \
+  -H "Content-Type: application/json" \
+  -H "Origin: ${BASE}" \
+  -d "$VALID_PAYLOAD_V2" \
+  "${BASE}/api/v1/local-sub/publish")"
+python3 - "$pub_v2_resp" "$TOK1" <<'PY'
+import json, sys
+data = json.loads(sys.argv[1])
+assert data["subscription"]["path"] == "/sub/" + sys.argv[2], "Token changed on re-publish!"
+assert data["subscription"]["revision"] == 2
+PY
+
+# Capture logs before restart, recreate container on same /data mount
+docker logs "$CONTAINER" >> "$LOG_CAPTURE" 2>&1
+docker rm -f "$CONTAINER" >/dev/null
+start_container
+
+dl_after_restart="$(curl -fsS "${SUB_BASE}/sub/${TOK1}")"
+echo "$dl_after_restart" | grep -q "updated-revision-marker"
+echo "    OK: stable subscription URL & updated YAML survived container restart"
+
+echo "==> [10/12] Verifying subscription port rejects missing/wrong tokens AND all admin UI/API paths"
+for p in "/sub" "/sub/" "/sub/wrong-token" "/" "/login" "/client-config-editor" "/healthz" "/api/v1/local-sub" "/api/v1/mihomo/validate" "/api/v1/mihomo/version"; do
+  code="$(curl -s -o /dev/null -w '%{http_code}' "${SUB_BASE}${p}")"
+  if [ "$code" != "404" ]; then
+    echo "ERROR: subscription port ${p} returned ${code}, want 404" >&2
+    exit 1
+  fi
+done
+echo "    OK: subscription port strictly isolated (all admin/invalid paths 404)"
+
+echo "==> [11/12] Verifying token rotation & revocation"
+# Re-authenticate after container restart (session secret was ephemeral)
+curl -fsS -c "$COOKIE_JAR" -X POST \
+  -H "Content-Type: application/json" \
+  -H "Origin: ${BASE}" \
+  -d "{\"password\":\"${TEST_PW}\"}" \
+  "${BASE}/api/v1/local-auth/login" >/dev/null
+
+rot_resp="$(curl -fsS -b "$COOKIE_JAR" -X POST \
+  -H "Origin: ${BASE}" \
+  "${BASE}/api/v1/local-sub/rotate")"
+TOK2="$(python3 - "$rot_resp" "$TOK1" <<'PY'
+import json, sys
+st = json.loads(sys.argv[1])
+tok2 = st["path"].removeprefix("/sub/")
+assert tok2 and tok2 != sys.argv[2], "Rotate did not change token"
+print(tok2)
+PY
+)"
+
+test "$(curl -s -o /dev/null -w '%{http_code}' "${SUB_BASE}/sub/${TOK1}")" = "404"
+curl -fsS "${SUB_BASE}/sub/${TOK2}" | grep -q "updated-revision-marker"
+
+curl -fsS -b "$COOKIE_JAR" -X POST \
+  -H "Origin: ${BASE}" \
+  "${BASE}/api/v1/local-sub/revoke" >/dev/null
+test "$(curl -s -o /dev/null -w '%{http_code}' "${SUB_BASE}/sub/${TOK2}")" = "404"
+echo "    OK: rotation invalidated old token & revocation disabled active token"
+
+echo "==> [12/12] Verifying container logs contain no passwords, tokens, or YAML secrets"
+docker logs "$CONTAINER" >> "$LOG_CAPTURE" 2>&1
+for secret in "$TEST_PW" "$TOK1" "$TOK2" "DUMMY_ALPHA_TOKEN_999" "DUMMY_ENTRY_PASSWORD_SECRET" "MUST_NOT_LEAK_TOKEN_XYZ" "MUST_NOT_LEAK_PASS_XYZ"; do
+  if grep -Fq "$secret" "$LOG_CAPTURE"; then
     echo "ERROR: container logs leaked secret: ${secret}" >&2
     exit 1
   fi
 done
-echo "    OK: zero secrets leaked in container logs"
+echo "    OK: zero secrets or subscription tokens leaked in container logs"
 echo "==> ALL NAS CONTAINER SMOKE CHECKS PASSED!"

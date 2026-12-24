@@ -61,4 +61,11 @@ func TestLoadRejectsInvalidBounds(t *testing.T) {
 	if _, err := Load(); err == nil {
 		t.Fatal("expected error when max bytes exceeds hard cap")
 	}
+
+	t.Setenv("NAS_VALIDATE_MAX_BYTES", "2097152")
+	t.Setenv("PORT", "8080")
+	t.Setenv("SUB_PORT", "8080")
+	if _, err := Load(); err == nil {
+		t.Fatal("expected error when PORT equals SUB_PORT")
+	}
 }
