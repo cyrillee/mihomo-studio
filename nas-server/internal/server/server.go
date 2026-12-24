@@ -86,6 +86,7 @@ func New(cfg *config.Config, runner mihomo.Runner, store *substore.Store, logger
 	mux.HandleFunc("/api/v1/mihomo/version", s.requireAPIAuth(s.handleMihomoVersion))
 	mux.HandleFunc("/api/v1/geosite", s.requireAPIAuth(s.handleGeosite))
 	mux.HandleFunc("/api/v1/local-sub", s.requireAPIAuth(s.handleLocalSubStatus))
+	mux.HandleFunc("/api/v1/local-sub/content", s.requireAPIAuth(s.handleLocalSubContent))
 	mux.HandleFunc("/api/v1/local-sub/publish", s.requireAPIAuth(s.handleLocalSubPublish))
 	mux.HandleFunc("/api/v1/local-sub/rotate", s.requireAPIAuth(s.handleLocalSubRotate))
 	mux.HandleFunc("/api/v1/local-sub/revoke", s.requireAPIAuth(s.handleLocalSubRevoke))
@@ -428,6 +429,32 @@ func (s *Server) handleLocalSubStatus(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Cache-Control", "no-store")
 	writeJSON(w, http.StatusOK, s.store.Status())
+}
+
+func (s *Server) handleLocalSubContent(w http.ResponseWriter, r *http.Request) {
+	reqID := w.Header().Get("X-Request-ID")
+	if r.Method != http.MethodGet {
+		writeError(w, reqID, http.StatusMethodNotAllowed, "method_not_allowed", "method not allowed")
+		return
+	}
+	if s.store == nil {
+		writeError(w, reqID, http.StatusServiceUnavailable, "unavailable", "subscription storage is not configured")
+		return
+	}
+	content, err := s.store.ReadPublished()
+	if err != nil {
+		if errors.Is(err, substore.ErrNotPublished) {
+			writeError(w, reqID, http.StatusNotFound, "not_published", "no configuration has been published yet")
+			return
+		}
+		s.logger.Error("local_sub_content_read_error",
+			slog.String("request_id", reqID),
+		)
+		writeError(w, reqID, http.StatusInternalServerError, "storage_error", "failed to load published configuration")
+		return
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	writeJSON(w, http.StatusOK, content)
 }
 
 func (s *Server) handleLocalSubPublish(w http.ResponseWriter, r *http.Request) {

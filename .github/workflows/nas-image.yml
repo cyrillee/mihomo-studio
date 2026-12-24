@@ -1,6 +1,8 @@
 name: Build & Publish NAS Local Editor Image (linux/amd64)
 
 on:
+  pull_request:
+    branches: [main]
   workflow_dispatch:
     inputs:
       image_tag:
@@ -21,22 +23,52 @@ on:
 
 permissions:
   contents: read
-  packages: write
 
 concurrency:
-  group: nas-image-${{ github.ref }}
+  group: nas-image-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
-  build-test-publish:
-    name: Test, Build (linux/amd64), Smoke & Publish
+  validate-and-smoke:
+    name: Validate, Build (linux/amd64) & Real Core Smoke
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     env:
       MIHOMO_VERSION: v1.19.35
       MIHOMO_FLAVOR: linux-amd64-compatible
+      MIHOMO_GZ_SHA256: 798912cbd19709af3851cfa774870c60750f6475d78dbf3379b56c68cd81ed6f
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      - name: Test workflow Docker tag validator
+        run: bash scripts/test-validate-docker-tag.sh
+
+      - name: Validate image metadata safely via env
+        id: meta
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          RAW_IMAGE_TAG: ${{ inputs.image_tag }}
+          RUN_ID: ${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          REPO_LOWER="$(printf '%s' "${GITHUB_REPOSITORY}" | tr '[:upper:]' '[:lower:]')"
+          SHORT_SHA="$(printf '%s' "${GITHUB_SHA}" | cut -c1-12)"
+          if [ "${EVENT_NAME}" = "workflow_dispatch" ]; then
+            TAG_CANDIDATE="${RAW_IMAGE_TAG}"
+          else
+            TAG_CANDIDATE="pr-${RUN_ID}-${SHORT_SHA}"
+          fi
+          SAFE_TAG="$(bash scripts/validate-docker-tag.sh "${TAG_CANDIDATE}")"
+          {
+            printf 'repo=%s\n' "${REPO_LOWER}"
+            printf 'short_sha=%s\n' "${SHORT_SHA}"
+            printf 'version_tag=%s\n' "${SAFE_TAG}"
+            printf 'sha_tag=sha-%s\n' "${SHORT_SHA}"
+            printf 'image_version=ghcr.io/%s:%s\n' "${REPO_LOWER}" "${SAFE_TAG}"
+            printf 'image_sha=ghcr.io/%s:sha-%s\n' "${REPO_LOWER}" "${SHORT_SHA}"
+          } >> "${GITHUB_OUTPUT}"
 
       - name: Setup Node.js 22
         uses: actions/setup-node@v4
@@ -66,29 +98,12 @@ jobs:
         working-directory: nas-server
         run: |
           go vet ./...
-          go test -v -race ./...
+          go test -v -race -count=1 ./...
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
 
-      - name: Compute image metadata
-        id: meta
-        run: |
-          REPO_LOWER="$(echo "${GITHUB_REPOSITORY}" | tr '[:upper:]' '[:lower:]')"
-          SHORT_SHA="$(echo "${GITHUB_SHA}" | cut -c1-12)"
-          SAFE_TAG="$(echo "${{ inputs.image_tag }}" | tr -cd 'A-Za-z0-9._-')"
-          if [ -z "${SAFE_TAG}" ]; then
-            echo "image_tag must not be empty after sanitization" >&2
-            exit 1
-          fi
-          echo "repo=${REPO_LOWER}" >> "$GITHUB_OUTPUT"
-          echo "short_sha=${SHORT_SHA}" >> "$GITHUB_OUTPUT"
-          echo "version_tag=${SAFE_TAG}" >> "$GITHUB_OUTPUT"
-          echo "sha_tag=sha-${SHORT_SHA}" >> "$GITHUB_OUTPUT"
-          echo "image_version=ghcr.io/${REPO_LOWER}:${SAFE_TAG}" >> "$GITHUB_OUTPUT"
-          echo "image_sha=ghcr.io/${REPO_LOWER}:sha-${SHORT_SHA}" >> "$GITHUB_OUTPUT"
-
-      - name: Build single-container linux/amd64 Docker image
+      - name: Build single-container linux/amd64 Docker image (validation)
         uses: docker/build-push-action@v6
         with:
           context: .
@@ -99,14 +114,71 @@ jobs:
           build-args: |
             MIHOMO_VERSION=${{ env.MIHOMO_VERSION }}
             MIHOMO_FLAVOR=${{ env.MIHOMO_FLAVOR }}
+            MIHOMO_GZ_SHA256=${{ env.MIHOMO_GZ_SHA256 }}
           tags: |
             ${{ steps.meta.outputs.image_version }}
             ${{ steps.meta.outputs.image_sha }}
           cache-from: type=gha
-          cache-to: type=gha,mode=max
+          cache-to: ${{ github.event_name == 'workflow_dispatch' && 'type=gha,mode=max' || '' }}
 
-      - name: Run real container smoke test (auth, v1.19.35, publish/persist/rotate/revoke, port isolation, redaction)
-        run: bash scripts/nas-smoke.sh "${{ steps.meta.outputs.image_version }}"
+      - name: Run real container smoke test (auth, v1.19.35, geodata, publish/load/persist/rotate/revoke, port isolation, redaction)
+        env:
+          SMOKE_IMAGE: ${{ steps.meta.outputs.image_version }}
+        run: bash scripts/nas-smoke.sh "${SMOKE_IMAGE}"
+
+  publish:
+    name: Publish Verified Image (GHCR & NAS Tarball)
+    needs: validate-and-smoke
+    if: github.event_name == 'workflow_dispatch' && (inputs.publish_ghcr || inputs.upload_tar_artifact)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    env:
+      MIHOMO_VERSION: v1.19.35
+      MIHOMO_FLAVOR: linux-amd64-compatible
+      MIHOMO_GZ_SHA256: 798912cbd19709af3851cfa774870c60750f6475d78dbf3379b56c68cd81ed6f
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Validate image metadata safely via env
+        id: meta
+        env:
+          RAW_IMAGE_TAG: ${{ inputs.image_tag }}
+        run: |
+          set -euo pipefail
+          REPO_LOWER="$(printf '%s' "${GITHUB_REPOSITORY}" | tr '[:upper:]' '[:lower:]')"
+          SHORT_SHA="$(printf '%s' "${GITHUB_SHA}" | cut -c1-12)"
+          SAFE_TAG="$(bash scripts/validate-docker-tag.sh "${RAW_IMAGE_TAG}")"
+          {
+            printf 'repo=%s\n' "${REPO_LOWER}"
+            printf 'short_sha=%s\n' "${SHORT_SHA}"
+            printf 'version_tag=%s\n' "${SAFE_TAG}"
+            printf 'sha_tag=sha-%s\n' "${SHORT_SHA}"
+            printf 'image_version=ghcr.io/%s:%s\n' "${REPO_LOWER}" "${SAFE_TAG}"
+            printf 'image_sha=ghcr.io/%s:sha-%s\n' "${REPO_LOWER}" "${SHORT_SHA}"
+          } >> "${GITHUB_OUTPUT}"
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build linux/amd64 image from verified cache
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: deploy/nas.Dockerfile
+          platforms: linux/amd64
+          load: true
+          push: false
+          build-args: |
+            MIHOMO_VERSION=${{ env.MIHOMO_VERSION }}
+            MIHOMO_FLAVOR=${{ env.MIHOMO_FLAVOR }}
+            MIHOMO_GZ_SHA256=${{ env.MIHOMO_GZ_SHA256 }}
+          tags: |
+            ${{ steps.meta.outputs.image_version }}
+            ${{ steps.meta.outputs.image_sha }}
+          cache-from: type=gha
 
       - name: Login to GitHub Container Registry (GITHUB_TOKEN)
         if: ${{ inputs.publish_ghcr }}
@@ -118,16 +190,25 @@ jobs:
 
       - name: Push verified image tags to GHCR
         if: ${{ inputs.publish_ghcr }}
+        env:
+          IMAGE_VERSION: ${{ steps.meta.outputs.image_version }}
+          IMAGE_SHA: ${{ steps.meta.outputs.image_sha }}
         run: |
-          docker push "${{ steps.meta.outputs.image_version }}"
-          docker push "${{ steps.meta.outputs.image_sha }}"
+          set -euo pipefail
+          docker push "${IMAGE_VERSION}"
+          docker push "${IMAGE_SHA}"
 
       - name: Export docker image tarball for offline NAS import
         if: ${{ inputs.upload_tar_artifact }}
+        env:
+          IMAGE_VERSION: ${{ steps.meta.outputs.image_version }}
+          VERSION_TAG: ${{ steps.meta.outputs.version_tag }}
+          SHORT_SHA: ${{ steps.meta.outputs.short_sha }}
         run: |
+          set -euo pipefail
           mkdir -p dist-image
-          TAR_NAME="mihomo-studio-nas-linux-amd64-${{ steps.meta.outputs.version_tag }}-${{ steps.meta.outputs.short_sha }}.tar.gz"
-          docker save "${{ steps.meta.outputs.image_version }}" | gzip -9 > "dist-image/${TAR_NAME}"
+          TAR_NAME="mihomo-studio-nas-linux-amd64-${VERSION_TAG}-${SHORT_SHA}.tar.gz"
+          docker save "${IMAGE_VERSION}" | gzip -9 > "dist-image/${TAR_NAME}"
           sha256sum "dist-image/${TAR_NAME}" > "dist-image/${TAR_NAME}.sha256"
           ls -lh dist-image/
 

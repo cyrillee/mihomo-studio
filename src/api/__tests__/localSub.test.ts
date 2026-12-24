@@ -1,5 +1,6 @@
 import { describe, expect, it, vi, afterEach } from 'vitest';
 import {
+  fetchLocalSubContent,
   fetchLocalSubStatus,
   publishLocalSub,
   rotateLocalSub,
@@ -82,5 +83,21 @@ describe('localSub API client', () => {
 
     mockFetch({ published: true, active: false, baseUrlConfigured: false, revision: 1, sizeBytes: 120 });
     expect((await revokeLocalSub()).active).toBe(false);
+  });
+
+  it('fetches published YAML content for authenticated admin editing and throws on error', async () => {
+    mockFetch({
+      config: 'mode: rule\nproxies: []\n',
+      revision: 3,
+      sizeBytes: 23,
+      sha256: 'abc123',
+      updatedAt: '2026-12-24T00:00:00Z',
+    });
+    const content = await fetchLocalSubContent();
+    expect(content.config).toBe('mode: rule\nproxies: []\n');
+    expect(content.revision).toBe(3);
+
+    mockFetch({ error: { code: 'unauthorized', message: 'authentication required' } }, false, 401);
+    await expect(fetchLocalSubContent()).rejects.toThrow('authentication required');
   });
 });

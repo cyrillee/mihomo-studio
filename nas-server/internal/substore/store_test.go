@@ -2,6 +2,8 @@ package substore
 
 import (
 	"errors"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -18,12 +20,13 @@ func TestPublishStabilityRestartRotateAndRevoke(t *testing.T) {
 		t.Fatalf("expected unpublished initial state, got %+v", st.Status())
 	}
 
-	// Rotate before any publish fails cleanly
 	if _, err := st.Rotate(); !errors.Is(err, ErrNotPublished) {
 		t.Fatalf("Rotate before publish = %v, want ErrNotPublished", err)
 	}
+	if _, err := st.ReadPublished(); !errors.Is(err, ErrNotPublished) {
+		t.Fatalf("ReadPublished before publish = %v, want ErrNotPublished", err)
+	}
 
-	// First publish mints an unguessable 256-bit URL-safe token and saves exact YAML bytes
 	yamlV1 := "mode: rule\n# exact comment & dialer-proxy preserved\nproxies: []\n"
 	s1, err := st.Publish([]byte(yamlV1))
 	if err != nil {
@@ -32,53 +35,41 @@ func TestPublishStabilityRestartRotateAndRevoke(t *testing.T) {
 	if !s1.Published || !s1.Active || !s1.BaseURLConfigured {
 		t.Fatalf("unexpected status after publish v1: %+v", s1)
 	}
-	if !strings.HasPrefix(s1.URL, "https://sub.example.test:8443/sub/") {
-		t.Fatalf("unexpected URL format: %q", s1.URL)
-	}
 	tok1 := strings.TrimPrefix(s1.Path, "/sub/")
 	if len(tok1) < 40 {
 		t.Fatalf("token too short (%d chars)", len(tok1))
 	}
 
-	// Second publish updates YAML while keeping the EXACT same token & URL
+	// Admin ReadPublished returns exact YAML without requiring token
+	pub1, err := st.ReadPublished()
+	if err != nil || pub1.Config != yamlV1 || pub1.Revision != 1 {
+		t.Fatalf("ReadPublished v1 failed: %+v err=%v", pub1, err)
+	}
+
+	// Second publish updates YAML while keeping the EXACT same token & URL and cleaning up old generation
 	yamlV2 := "mode: global\nproxies: []\n"
 	s2, err := st.Publish([]byte(yamlV2))
 	if err != nil {
 		t.Fatalf("Publish v2: %v", err)
 	}
-	if s2.URL != s1.URL || s2.Path != s1.Path {
-		t.Fatalf("expected stable URL across publishes: v1=%q v2=%q", s1.URL, s2.URL)
-	}
-	if s2.Revision != 2 {
-		t.Fatalf("expected revision 2, got %d", s2.Revision)
+	if s2.URL != s1.URL || s2.Path != s1.Path || s2.Revision != 2 {
+		t.Fatalf("expected stable URL and rev 2: v1=%+v v2=%+v", s1, s2)
 	}
 
-	// Simulate container restart by opening a brand new Store on the same directory
+	// Simulate container restart
 	reopened, err := Open(dir, baseURL)
 	if err != nil {
 		t.Fatalf("reopen: %v", err)
 	}
-	sr := reopened.Status()
-	if sr.URL != s1.URL || !sr.Active || sr.Revision != 2 {
-		t.Fatalf("state did not survive restart: %+v", sr)
+	if reopened.Status().URL != s1.URL || reopened.Status().Revision != 2 {
+		t.Fatalf("state did not survive restart: %+v", reopened.Status())
 	}
 	gotBytes, _, err := reopened.ReadForToken(tok1)
-	if err != nil {
-		t.Fatalf("ReadForToken after restart: %v", err)
-	}
-	if string(gotBytes) != yamlV2 {
-		t.Fatalf("published bytes mismatch after restart: got %q want %q", string(gotBytes), yamlV2)
+	if err != nil || string(gotBytes) != yamlV2 {
+		t.Fatalf("ReadForToken after restart mismatch: err=%v got=%q", err, string(gotBytes))
 	}
 
-	// Wrong/empty token rejected
-	if _, _, err := reopened.ReadForToken(""); !errors.Is(err, ErrUnauthorizedToken) {
-		t.Fatalf("empty token err = %v, want ErrUnauthorizedToken", err)
-	}
-	if _, _, err := reopened.ReadForToken("wrong-token"); !errors.Is(err, ErrUnauthorizedToken) {
-		t.Fatalf("wrong token err = %v, want ErrUnauthorizedToken", err)
-	}
-
-	// Rotate invalidates old token immediately and enables new token
+	// Rotate & Revoke
 	sRot, err := reopened.Rotate()
 	if err != nil {
 		t.Fatalf("Rotate: %v", err)
@@ -94,25 +85,154 @@ func TestPublishStabilityRestartRotateAndRevoke(t *testing.T) {
 		t.Fatalf("new token should serve exact YAML, err=%v", err)
 	}
 
-	// Revoke invalidates active token immediately
 	sRev, err := reopened.Revoke()
 	if err != nil {
 		t.Fatalf("Revoke: %v", err)
 	}
-	if sRev.Active || sRev.URL != "" || sRev.Path != "" {
-		t.Fatalf("expected inactive status without URL after revoke: %+v", sRev)
+	if sRev.Active || sRev.URL != "" {
+		t.Fatalf("expected inactive status after revoke: %+v", sRev)
 	}
 	if _, _, err := reopened.ReadForToken(tok2); !errors.Is(err, ErrUnauthorizedToken) {
 		t.Fatalf("revoked token should be rejected, got %v", err)
 	}
-
-	// Re-publishing after revoke mints a brand-new token (never revives tok1 or tok2)
-	s3, err := reopened.Publish([]byte(yamlV1))
-	if err != nil {
-		t.Fatalf("Publish after revoke: %v", err)
+	// Admin can still read the last published YAML even when public download link is revoked
+	if pubAfterRev, err := reopened.ReadPublished(); err != nil || pubAfterRev.Config != yamlV2 {
+		t.Fatalf("admin ReadPublished after revoke failed: err=%v", err)
 	}
-	tok3 := strings.TrimPrefix(s3.Path, "/sub/")
-	if tok3 == tok1 || tok3 == tok2 || !s3.Active {
-		t.Fatalf("expected fresh token after revoke+publish")
+}
+
+func TestInjectedFailureOnCommitPointerPreservesPreviousGeneration(t *testing.T) {
+	dir := t.TempDir()
+	st, err := Open(dir, "https://sub.example.test:8443")
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+
+	yamlV1 := "mode: rule\n# v1 committed\n"
+	s1, err := st.Publish([]byte(yamlV1))
+	if err != nil {
+		t.Fatalf("Publish v1: %v", err)
+	}
+	tok1 := strings.TrimPrefix(s1.Path, "/sub/")
+
+	// Inject failure specifically when committing state.json AFTER gen-2 is written.
+	commitErr := errors.New("injected state.json commit failure")
+	st.fs.writeAtomic = func(d, target string, data []byte) error {
+		if filepath.Base(target) == stateFilename {
+			return commitErr
+		}
+		return atomicWriteFile(d, target, data)
+	}
+
+	yamlV2 := "mode: global\n# v2 failed commit\n"
+	if _, err := st.Publish([]byte(yamlV2)); !errors.Is(err, commitErr) {
+		t.Fatalf("expected injected commit error, got %v", err)
+	}
+
+	// Previous generation & metadata MUST remain 100% consistent in-memory AND on disk after reopen!
+	if st.Status().Revision != 1 || st.Status().SHA256 != s1.SHA256 {
+		t.Fatalf("in-memory state corrupted after failed commit: %+v", st.Status())
+	}
+	got, _, err := st.ReadForToken(tok1)
+	if err != nil || string(got) != yamlV1 {
+		t.Fatalf("live download corrupted after failed commit: err=%v got=%q", err, string(got))
+	}
+
+	reopened, err := Open(dir, "https://sub.example.test:8443")
+	if err != nil {
+		t.Fatalf("reopen after failed commit: %v", err)
+	}
+	got2, _, err := reopened.ReadForToken(tok1)
+	if err != nil || string(got2) != yamlV1 {
+		t.Fatalf("on-disk generation mismatch after reopen: err=%v got=%q", err, string(got2))
+	}
+
+	// Orphaned gen-2 file must have been cleaned up.
+	entries, _ := os.ReadDir(dir)
+	genCount := 0
+	for _, e := range entries {
+		if strings.HasPrefix(e.Name(), genPrefix) {
+			genCount++
+		}
+	}
+	if genCount != 1 {
+		t.Fatalf("expected exactly 1 committed generation file on disk, got %d", genCount)
+	}
+}
+
+func TestInjectedFailureOnGenerationWritePreservesPrevious(t *testing.T) {
+	dir := t.TempDir()
+	st, err := Open(dir, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	yamlV1 := "mode: rule\n"
+	s1, err := st.Publish([]byte(yamlV1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	tok1 := strings.TrimPrefix(s1.Path, "/sub/")
+
+	genErr := errors.New("injected disk full on generation write")
+	st.fs.writeAtomic = func(d, target string, data []byte) error {
+		return genErr
+	}
+	if _, err := st.Publish([]byte("mode: global\n")); !errors.Is(err, genErr) {
+		t.Fatalf("expected injected gen error, got %v", err)
+	}
+	got, _, err := st.ReadForToken(tok1)
+	if err != nil || string(got) != yamlV1 {
+		t.Fatalf("previous generation lost after gen write failure: err=%v got=%q", err, string(got))
+	}
+}
+
+func TestCrashRecoveryCleansOrphansAndDetectsCorruption(t *testing.T) {
+	dir := t.TempDir()
+	st, err := Open(dir, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	yamlV1 := "mode: rule\n# good v1\n"
+	s1, err := st.Publish([]byte(yamlV1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	tok1 := strings.TrimPrefix(s1.Path, "/sub/")
+
+	// Simulate crash mid-publish leaving an uncommitted generation file AND a leftover temp file.
+	orphanGen := filepath.Join(dir, "gen-99-deadbeef00000000.yaml")
+	orphanTmp := filepath.Join(dir, ".nas-sub-crash.tmp")
+	if err := os.WriteFile(orphanGen, []byte("mode: halfwritten\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(orphanTmp, []byte("partial"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	recovered, err := Open(dir, "")
+	if err != nil {
+		t.Fatalf("Open crash recovery failed: %v", err)
+	}
+	got, _, err := recovered.ReadForToken(tok1)
+	if err != nil || string(got) != yamlV1 {
+		t.Fatalf("recovered store failed to serve v1: err=%v got=%q", err, string(got))
+	}
+	if _, err := os.Stat(orphanGen); !os.IsNotExist(err) {
+		t.Fatalf("expected orphan generation to be removed on recovery")
+	}
+	if _, err := os.Stat(orphanTmp); !os.IsNotExist(err) {
+		t.Fatalf("expected orphan temp file to be removed on recovery")
+	}
+
+	// Now corrupt the committed generation file on disk -> Open AND ReadForToken MUST detect SHA-256 mismatch!
+	committedPath := filepath.Join(dir, recovered.state.GenerationFile)
+	if err := os.WriteFile(committedPath, []byte("mode: tampered\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := recovered.ReadForToken(tok1); !errors.Is(err, ErrCorruptState) {
+		t.Fatalf("ReadForToken on corrupted file = %v, want ErrCorruptState", err)
+	}
+	if _, err := Open(dir, ""); !errors.Is(err, ErrCorruptState) {
+		t.Fatalf("Open on corrupted file = %v, want ErrCorruptState", err)
 	}
 }

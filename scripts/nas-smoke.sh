@@ -71,8 +71,9 @@ echo "==> [3/12] Verifying unauthenticated admin page & API protection"
 page_code="$(curl -s -o /dev/null -w '%{http_code}' "${BASE}/")"
 api_code="$(curl -s -o /dev/null -w '%{http_code}' "${BASE}/api/v1/mihomo/version")"
 sub_api_code="$(curl -s -o /dev/null -w '%{http_code}' "${BASE}/api/v1/local-sub")"
-if [ "$page_code" != "302" ] || [ "$api_code" != "401" ] || [ "$sub_api_code" != "401" ]; then
-  echo "ERROR: expected unauth page=302 api=401 sub_api=401, got ${page_code}/${api_code}/${sub_api_code}" >&2
+sub_content_code="$(curl -s -o /dev/null -w '%{http_code}' "${BASE}/api/v1/local-sub/content")"
+if [ "$page_code" != "302" ] || [ "$api_code" != "401" ] || [ "$sub_api_code" != "401" ] || [ "$sub_content_code" != "401" ]; then
+  echo "ERROR: expected unauth page=302 api=401 sub_api=401 sub_content=401, got ${page_code}/${api_code}/${sub_api_code}/${sub_content_code}" >&2
   exit 1
 fi
 echo "    OK: unauthenticated admin routes blocked"
@@ -204,13 +205,14 @@ proxy-groups:
 rules:
   - GEOSITE,cn,DIRECT
   - GEOIP,CN,DIRECT,no-resolve
+  - IP-ASN,13335,DIRECT,no-resolve
   - MATCH,PROXY
 YAML
 )"
 
 VALID_PAYLOAD="$(python3 -c 'import json,sys; print(json.dumps({"config": sys.stdin.read()}))' <<< "$VALID_YAML_V1")"
 
-echo "==> [6/12] Verifying valid multi-provider YAML passes real mihomo -t"
+echo "==> [6/12] Verifying valid multi-provider YAML (MMDB + ASN + geodata-mode) passes real mihomo -t"
 valid_resp="$(curl -fsS -b "$COOKIE_JAR" -X POST \
   -H "Content-Type: application/json" \
   -H "Origin: ${BASE}" \
@@ -220,10 +222,24 @@ python3 - "$valid_resp" <<'PY'
 import json, sys
 data = json.loads(sys.argv[1])
 assert data.get("valid") is True and data.get("exitCode") == 0, f"Unexpected validate result: {data}"
-print(f"    OK: valid YAML passed real mihomo -t in {data.get('durationMs')}ms")
+print(f"    OK: valid YAML (country.mmdb + geosite.dat + ASN.mmdb) passed real mihomo -t in {data.get('durationMs')}ms")
 PY
 
-echo "==> [7/12] Verifying explicit Publish validates with real mihomo -t & serves exact YAML on isolated subscription port"
+GEODATA_MODE_YAML="$(printf 'geodata-mode: true\n%s\n' "$VALID_YAML_V1")"
+GEODATA_PAYLOAD="$(python3 -c 'import json,sys; print(json.dumps({"config": sys.stdin.read()}))' <<< "$GEODATA_MODE_YAML")"
+geodata_resp="$(curl -fsS -b "$COOKIE_JAR" -X POST \
+  -H "Content-Type: application/json" \
+  -H "Origin: ${BASE}" \
+  -d "$GEODATA_PAYLOAD" \
+  "${BASE}/api/v1/mihomo/validate")"
+python3 - "$geodata_resp" <<'PY'
+import json, sys
+data = json.loads(sys.argv[1])
+assert data.get("valid") is True and data.get("exitCode") == 0, f"Unexpected geodata-mode validate result: {data}"
+print(f"    OK: geodata-mode YAML (geoip.dat + geosite.dat + ASN.mmdb) passed real mihomo -t in {data.get('durationMs')}ms")
+PY
+
+echo "==> [7/12] Verifying explicit Publish validates with real mihomo -t, admin load-content works, & subscription port serves exact YAML"
 pub_resp="$(curl -fsS -b "$COOKIE_JAR" -X POST \
   -H "Content-Type: application/json" \
   -H "Origin: ${BASE}" \
@@ -243,6 +259,16 @@ assert len(tok) >= 40, f"Token too short: {len(tok)}"
 print(tok)
 PY
 )"
+
+# Verify authenticated admin can load published YAML without knowing the token (second-browser workflow)
+content_resp="$(curl -fsS -b "$COOKIE_JAR" "${BASE}/api/v1/local-sub/content")"
+python3 - "$VALID_YAML_V1" "$content_resp" <<'PY'
+import json, sys
+data = json.loads(sys.argv[2])
+assert data.get("revision") == 1, f"Unexpected revision: {data}"
+assert data.get("config", "").rstrip("\n") == sys.argv[1].rstrip("\n"), "Admin loaded YAML differs from published YAML!"
+print("    OK: authenticated admin /api/v1/local-sub/content returned exact published YAML")
+PY
 
 # Download via isolated subscription port WITHOUT admin cookie; verify exact bytes match
 dl_v1="$(curl -fsS "${SUB_BASE}/sub/${TOK1}")"
@@ -329,7 +355,7 @@ echo "$dl_after_restart" | grep -q "updated-revision-marker"
 echo "    OK: stable subscription URL & updated YAML survived container restart"
 
 echo "==> [10/12] Verifying subscription port rejects missing/wrong tokens AND all admin UI/API paths"
-for p in "/sub" "/sub/" "/sub/wrong-token" "/" "/login" "/client-config-editor" "/healthz" "/api/v1/local-sub" "/api/v1/mihomo/validate" "/api/v1/mihomo/version"; do
+for p in "/sub" "/sub/" "/sub/wrong-token" "/" "/login" "/client-config-editor" "/healthz" "/api/v1/local-sub" "/api/v1/local-sub/content" "/api/v1/mihomo/validate" "/api/v1/mihomo/version"; do
   code="$(curl -s -o /dev/null -w '%{http_code}' "${SUB_BASE}${p}")"
   if [ "$code" != "404" ]; then
     echo "ERROR: subscription port ${p} returned ${code}, want 404" >&2

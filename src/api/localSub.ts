@@ -17,6 +17,15 @@ export interface LocalSubStatus {
   sha256?: string;
 }
 
+export interface LocalSubContent {
+  config: string;
+  revision: number;
+  publishedAt?: string;
+  updatedAt?: string;
+  sizeBytes: number;
+  sha256: string;
+}
+
 export type LocalPublishOutcome =
   | { kind: 'published'; subscription: LocalSubStatus; validation: ValidateResult }
   | {
@@ -48,6 +57,20 @@ export async function fetchLocalSubStatus(): Promise<LocalSubStatus | null> {
   } catch {
     return null;
   }
+}
+
+export async function fetchLocalSubContent(): Promise<LocalSubContent> {
+  const response = await fetch(`${API_BASE_URL}/api/v1/local-sub/content`, {
+    headers: { Accept: 'application/json' },
+    credentials: 'same-origin',
+  });
+  const body = (await response.json().catch(() => ({}))) as LocalSubContent & {
+    error?: { message?: string };
+  };
+  if (!response.ok) {
+    throw new Error(body.error?.message || `HTTP ${response.status}`);
+  }
+  return body;
 }
 
 export async function publishLocalSub(config: string): Promise<LocalPublishOutcome> {

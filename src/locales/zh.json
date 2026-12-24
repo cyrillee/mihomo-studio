@@ -41,7 +41,16 @@
       "reenable": "重新生成链接",
       "revoke": "撤销链接",
       "confirmRotate": "确认轮换令牌？旧链接将立即失效，需在 OpenClash / Stash 更新地址。",
-      "confirmRevoke": "确认撤销订阅链接？当前令牌将立即停用。"
+      "confirmRevoke": "确认撤销订阅链接？当前令牌将立即停用。",
+      "scopeNote": "说明：mihomo -t 仅校验 YAML 语法、字段结构、策略引用与内置 geodata，不会发起网络请求，也不证明上游订阅或代理节点在线可用。",
+      "loadToEditor": "载入已发布配置到编辑器",
+      "loadingToEditor": "正在载入已发布配置…",
+      "loadHint": "在另一台电脑或浏览器访问时，可直接从 NAS 拉取当前已发布 YAML 继续编辑，无需手动复制粘贴。",
+      "loadConfirmTitle": "替换当前编辑器草稿？",
+      "loadConfirmMessage": "当前浏览器草稿与 NAS 已发布配置（版本 #{{rev}}）不同。载入将覆盖当前编辑器中未发布的本地修改，确认继续吗？",
+      "loadConfirmButton": "确认载入并替换",
+      "loadSuccess": "已从 NAS 载入已发布配置（版本 #{{rev}}）到可视化编辑器",
+      "loadParseFailed": "解析已发布 YAML 失败：{{message}}"
     }
   },
   "nav": {

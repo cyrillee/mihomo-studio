@@ -17,25 +17,31 @@ import (
 )
 
 const (
-	publishedFilename = "published.yaml"
-	metaFilename      = "meta.json"
+	stateFilename = "state.json"
+	genPrefix     = "gen-"
+	genSuffix     = ".yaml"
+	tmpPrefix     = ".nas-sub-"
 )
 
 var (
-	// ErrNotPublished is returned when rotating before any config has been published.
+	// ErrNotPublished is returned when loading or rotating before any config has been published.
 	ErrNotPublished = errors.New("no configuration has been published yet")
 	// ErrUnauthorizedToken is returned when a download token is missing, invalid, revoked, or rotated out.
 	ErrUnauthorizedToken = errors.New("invalid or inactive subscription token")
+	// ErrCorruptState is returned when committed metadata or the referenced generation file fails integrity checks.
+	ErrCorruptState = errors.New("published subscription failed integrity check")
 )
 
-type metaDisk struct {
-	Token       string `json:"token"`
-	Active      bool   `json:"active"`
-	PublishedAt string `json:"publishedAt,omitempty"`
-	UpdatedAt   string `json:"updatedAt,omitempty"`
-	Revision    int    `json:"revision"`
-	SizeBytes   int    `json:"sizeBytes"`
-	SHA256      string `json:"sha256,omitempty"`
+type stateDisk struct {
+	Version        int    `json:"version"`
+	Token          string `json:"token"`
+	Active         bool   `json:"active"`
+	GenerationFile string `json:"generationFile,omitempty"`
+	PublishedAt    string `json:"publishedAt,omitempty"`
+	UpdatedAt      string `json:"updatedAt,omitempty"`
+	Revision       int    `json:"revision"`
+	SizeBytes      int    `json:"sizeBytes"`
+	SHA256         string `json:"sha256,omitempty"`
 }
 
 // Status is the authenticated admin view of the published subscription.
@@ -53,20 +59,52 @@ type Status struct {
 	SHA256            string `json:"sha256,omitempty"`
 }
 
-// Store provides minimal, file-backed, atomic persistence for a single published
-// Mihomo YAML subscription and its unguessable download token.
+// PublishedContent is returned to authenticated admin callers explicitly loading
+// the current published YAML into the visual editor (never includes download token).
+type PublishedContent struct {
+	Config      string `json:"config"`
+	Revision    int    `json:"revision"`
+	PublishedAt string `json:"publishedAt,omitempty"`
+	UpdatedAt   string `json:"updatedAt,omitempty"`
+	SizeBytes   int    `json:"sizeBytes"`
+	SHA256      string `json:"sha256"`
+}
+
+// fsOps allows unit tests to inject write, rename, and fsync failures cleanly.
+type fsOps struct {
+	writeAtomic func(dir, targetPath string, data []byte) error
+	syncDir     func(dir string) error
+}
+
+func defaultFSOps() fsOps {
+	return fsOps{
+		writeAtomic: atomicWriteFile,
+		syncDir:     syncDirectory,
+	}
+}
+
+// Store provides crash-safe, file-backed persistence using immutable YAML
+// generation files (`gen-<rev>-<hash>.yaml`) committed via a single atomic
+// pointer file (`state.json`) with file + directory fsync and SHA-256
+// integrity verification on load and read.
 type Store struct {
 	mu      sync.RWMutex
 	dir     string
 	baseURL string
-	meta    metaDisk
+	state   stateDisk
 	hasFile bool
 	now     func() time.Time
+	fs      fsOps
 }
 
-// Open initializes the store against dir, loading any previously published
-// metadata so the subscription URL and content survive container restarts.
+// Open initializes the store against dir, cleans up any orphaned temp or
+// uncommitted generation files left by a prior crash, and verifies the
+// SHA-256 & size integrity of the committed generation file.
 func Open(dir, baseURL string) (*Store, error) {
+	return openWithOps(dir, baseURL, defaultFSOps())
+}
+
+func openWithOps(dir, baseURL string, ops fsOps) (*Store, error) {
 	if strings.TrimSpace(dir) == "" {
 		return nil, fmt.Errorf("NAS_DATA_DIR must not be empty")
 	}
@@ -78,36 +116,72 @@ func Open(dir, baseURL string) (*Store, error) {
 		dir:     dir,
 		baseURL: strings.TrimRight(strings.TrimSpace(baseURL), "/"),
 		now:     time.Now,
+		fs:      ops,
 	}
 
-	if err := s.loadLocked(); err != nil {
+	if err := s.loadAndVerifyLocked(); err != nil {
 		return nil, err
 	}
 	return s, nil
 }
 
-func (s *Store) loadLocked() error {
-	metaPath := filepath.Join(s.dir, metaFilename)
-	raw, err := os.ReadFile(metaPath)
+func (s *Store) loadAndVerifyLocked() error {
+	statePath := filepath.Join(s.dir, stateFilename)
+	raw, err := os.ReadFile(statePath)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
+			// Clean up any temp or uncommitted generation files from an interrupted first publish.
+			s.cleanupOrphansLocked("")
 			return nil
 		}
-		return fmt.Errorf("read subscription metadata: %w", err)
+		return fmt.Errorf("read subscription state: %w", err)
 	}
 
-	var m metaDisk
-	if err := json.Unmarshal(raw, &m); err != nil {
-		return fmt.Errorf("parse subscription metadata: %w", err)
+	var st stateDisk
+	if err := json.Unmarshal(raw, &st); err != nil {
+		return fmt.Errorf("%w: parse state.json: %v", ErrCorruptState, err)
 	}
-	if info, err := os.Stat(filepath.Join(s.dir, publishedFilename)); err == nil && !info.IsDir() {
+
+	if st.GenerationFile != "" {
+		if err := validateGenerationFilename(st.GenerationFile); err != nil {
+			return fmt.Errorf("%w: %v", ErrCorruptState, err)
+		}
+		genPath := filepath.Join(s.dir, st.GenerationFile)
+		data, err := os.ReadFile(genPath)
+		if err != nil {
+			return fmt.Errorf("%w: missing generation %q: %v", ErrCorruptState, st.GenerationFile, err)
+		}
+		if err := verifyIntegrity(data, st.SizeBytes, st.SHA256); err != nil {
+			return fmt.Errorf("%w: %v", ErrCorruptState, err)
+		}
 		s.hasFile = true
-	} else {
-		// Metadata exists without the YAML file: treat as not published until re-published.
-		s.hasFile = false
-		m.Active = false
 	}
-	s.meta = m
+
+	s.state = st
+	// Remove leftover temp files and any uncommitted generation files from a previous crash.
+	s.cleanupOrphansLocked(st.GenerationFile)
+	return nil
+}
+
+func validateGenerationFilename(name string) error {
+	if name == "" || filepath.Base(name) != name || strings.ContainsAny(name, `/\`) {
+		return fmt.Errorf("invalid generation filename %q", name)
+	}
+	if !strings.HasPrefix(name, genPrefix) || !strings.HasSuffix(name, genSuffix) {
+		return fmt.Errorf("unexpected generation filename %q", name)
+	}
+	return nil
+}
+
+func verifyIntegrity(data []byte, wantSize int, wantSHA256 string) error {
+	if len(data) != wantSize {
+		return fmt.Errorf("size mismatch: got %d, want %d", len(data), wantSize)
+	}
+	sum := sha256.Sum256(data)
+	gotHex := hex.EncodeToString(sum[:])
+	if !strings.EqualFold(gotHex, wantSHA256) {
+		return fmt.Errorf("sha256 mismatch")
+	}
 	return nil
 }
 
@@ -118,16 +192,18 @@ func (s *Store) Status() Status {
 	return s.statusLocked()
 }
 
-// HasPublished reports whether a valid published YAML currently exists on disk.
+// HasPublished reports whether a valid published YAML generation is committed.
 func (s *Store) HasPublished() bool {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	return s.hasFile
 }
 
-// Publish atomically persists exact YAML bytes and updates metadata.
-// If an active token already exists, it is preserved so OpenClash/Stash URLs stay stable.
-// If no active token exists (first publish or after revocation), a fresh 256-bit token is minted.
+// Publish writes an immutable generation file (`gen-<rev>-<hash>.yaml`) and
+// then atomically commits `state.json` via a single rename + directory fsync.
+//
+// If writing the generation file OR committing `state.json` fails, the previous
+// `state.json` and previous generation file are NEVER touched or overwritten.
 func (s *Store) Publish(yamlBytes []byte) (Status, error) {
 	if len(yamlBytes) == 0 {
 		return Status{}, fmt.Errorf("cannot publish empty YAML")
@@ -140,7 +216,8 @@ func (s *Store) Publish(yamlBytes []byte) (Status, error) {
 	sum := sha256.Sum256(yamlBytes)
 	sumHex := hex.EncodeToString(sum[:])
 
-	next := s.meta
+	next := s.state
+	next.Version = 1
 	if !next.Active || next.Token == "" {
 		tok, err := generateToken()
 		if err != nil {
@@ -156,41 +233,53 @@ func (s *Store) Publish(yamlBytes []byte) (Status, error) {
 	next.Revision++
 	next.SizeBytes = len(yamlBytes)
 	next.SHA256 = sumHex
+	next.GenerationFile = fmt.Sprintf("%s%d-%s%s", genPrefix, next.Revision, sumHex[:16], genSuffix)
 
-	metaBytes, err := json.MarshalIndent(next, "", "  ")
+	// Step 1: Write immutable generation file (temp -> fsync -> rename -> dir fsync).
+	// Existing committed generation and state.json remain completely untouched.
+	genPath := filepath.Join(s.dir, next.GenerationFile)
+	if err := s.fs.writeAtomic(s.dir, genPath, yamlBytes); err != nil {
+		return Status{}, fmt.Errorf("write immutable generation: %w", err)
+	}
+	if err := s.fs.syncDir(s.dir); err != nil {
+		_ = os.Remove(genPath)
+		return Status{}, fmt.Errorf("sync data dir after generation write: %w", err)
+	}
+
+	// Step 2: Single atomic commit of state.json pointing to the new generation.
+	stateBytes, err := marshalState(next)
 	if err != nil {
-		return Status{}, fmt.Errorf("marshal metadata: %w", err)
+		_ = os.Remove(genPath)
+		return Status{}, err
 	}
-	metaBytes = append(metaBytes, '\n')
-
-	pubPath := filepath.Join(s.dir, publishedFilename)
-	metaPath := filepath.Join(s.dir, metaFilename)
-
-	// Capture existing YAML (if any) so a metadata write failure rolls back cleanly.
-	var prevYAML []byte
-	hadPrev := s.hasFile
-	if hadPrev {
-		prevYAML, _ = os.ReadFile(pubPath)
+	statePath := filepath.Join(s.dir, stateFilename)
+	if err := s.fs.writeAtomic(s.dir, statePath, stateBytes); err != nil {
+		// Commit failed: clean up the unreferenced new generation; old generation + state.json are intact.
+		_ = os.Remove(genPath)
+		return Status{}, fmt.Errorf("commit subscription state: %w", err)
 	}
-
-	if err := atomicWriteFile(s.dir, pubPath, yamlBytes); err != nil {
-		return Status{}, fmt.Errorf("persist published yaml: %w", err)
-	}
-	if err := atomicWriteFile(s.dir, metaPath, metaBytes); err != nil {
-		if hadPrev && len(prevYAML) > 0 {
-			_ = atomicWriteFile(s.dir, pubPath, prevYAML)
-		} else if !hadPrev {
-			_ = os.Remove(pubPath)
-		}
-		return Status{}, fmt.Errorf("persist subscription metadata: %w", err)
+	if err := s.fs.syncDir(s.dir); err != nil {
+		// Note: state.json rename already occurred on disk; update in-memory state to match on-disk truth
+		// rather than lying about what is live, while still surfacing the durability error.
+		s.state = next
+		s.hasFile = true
+		return Status{}, fmt.Errorf("sync data dir after state commit: %w", err)
 	}
 
-	s.meta = next
+	prevGen := s.state.GenerationFile
+	s.state = next
 	s.hasFile = true
+
+	// Step 3: Post-commit garbage collection of superseded generation files.
+	if prevGen != "" && prevGen != next.GenerationFile {
+		_ = os.Remove(filepath.Join(s.dir, prevGen))
+	}
+	s.cleanupOrphansLocked(next.GenerationFile)
+
 	return s.statusLocked(), nil
 }
 
-// Rotate mints a brand-new 256-bit unguessable token, immediately invalidating the previous token.
+// Rotate mints a brand-new 256-bit unguessable token via a single atomic state.json commit.
 func (s *Store) Rotate() (Status, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -202,20 +291,19 @@ func (s *Store) Rotate() (Status, error) {
 	if err != nil {
 		return Status{}, fmt.Errorf("generate subscription token: %w", err)
 	}
-	next := s.meta
+	next := s.state
+	next.Version = 1
 	next.Token = tok
 	next.Active = true
 	next.UpdatedAt = s.now().UTC().Format(time.RFC3339)
 
-	if err := s.writeMetaLocked(next); err != nil {
+	if err := s.commitStateLocked(next); err != nil {
 		return Status{}, err
 	}
-	s.meta = next
 	return s.statusLocked(), nil
 }
 
-// Revoke clears the current token and deactivates the subscription URL immediately.
-// The published YAML remains safely on disk so rotating or re-publishing issues a fresh token.
+// Revoke clears the current token and deactivates downloads via a single atomic state.json commit.
 func (s *Store) Revoke() (Status, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -223,66 +311,128 @@ func (s *Store) Revoke() (Status, error) {
 	if !s.hasFile {
 		return s.statusLocked(), nil
 	}
-	next := s.meta
+	next := s.state
+	next.Version = 1
 	next.Token = ""
 	next.Active = false
 	next.UpdatedAt = s.now().UTC().Format(time.RFC3339)
 
-	if err := s.writeMetaLocked(next); err != nil {
+	if err := s.commitStateLocked(next); err != nil {
 		return Status{}, err
 	}
-	s.meta = next
 	return s.statusLocked(), nil
 }
 
+// ReadPublished returns the exact committed YAML and metadata for authenticated
+// admin callers (used to load the current published config into a second browser).
+func (s *Store) ReadPublished() (PublishedContent, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	if !s.hasFile || s.state.GenerationFile == "" {
+		return PublishedContent{}, ErrNotPublished
+	}
+	data, err := s.readVerifiedLocked()
+	if err != nil {
+		return PublishedContent{}, err
+	}
+	return PublishedContent{
+		Config:      string(data),
+		Revision:    s.state.Revision,
+		PublishedAt: s.state.PublishedAt,
+		UpdatedAt:   s.state.UpdatedAt,
+		SizeBytes:   s.state.SizeBytes,
+		SHA256:      s.state.SHA256,
+	}, nil
+}
+
 // ReadForToken verifies the supplied token in constant time and returns the
-// exact verbatim bytes of the published YAML plus its SHA-256 hex digest.
+// integrity-checked exact verbatim bytes of the committed YAML generation.
 func (s *Store) ReadForToken(candidate string) ([]byte, string, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
-	if !s.hasFile || !s.meta.Active || s.meta.Token == "" || candidate == "" {
+	if !s.hasFile || !s.state.Active || s.state.Token == "" || candidate == "" {
 		return nil, "", ErrUnauthorizedToken
 	}
 
-	wantHash := sha256.Sum256([]byte(s.meta.Token))
+	wantHash := sha256.Sum256([]byte(s.state.Token))
 	gotHash := sha256.Sum256([]byte(candidate))
 	if subtle.ConstantTimeCompare(gotHash[:], wantHash[:]) != 1 {
 		return nil, "", ErrUnauthorizedToken
 	}
 
-	data, err := os.ReadFile(filepath.Join(s.dir, publishedFilename))
+	data, err := s.readVerifiedLocked()
 	if err != nil {
-		return nil, "", fmt.Errorf("read published yaml: %w", err)
+		return nil, "", err
 	}
-	return data, s.meta.SHA256, nil
+	return data, s.state.SHA256, nil
 }
 
-func (s *Store) writeMetaLocked(next metaDisk) error {
-	metaBytes, err := json.MarshalIndent(next, "", "  ")
+func (s *Store) readVerifiedLocked() ([]byte, error) {
+	if err := validateGenerationFilename(s.state.GenerationFile); err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrCorruptState, err)
+	}
+	data, err := os.ReadFile(filepath.Join(s.dir, s.state.GenerationFile))
 	if err != nil {
-		return fmt.Errorf("marshal metadata: %w", err)
+		return nil, fmt.Errorf("read committed generation: %w", err)
 	}
-	metaBytes = append(metaBytes, '\n')
-	if err := atomicWriteFile(s.dir, filepath.Join(s.dir, metaFilename), metaBytes); err != nil {
-		return fmt.Errorf("persist subscription metadata: %w", err)
+	if err := verifyIntegrity(data, s.state.SizeBytes, s.state.SHA256); err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrCorruptState, err)
 	}
+	return data, nil
+}
+
+func (s *Store) commitStateLocked(next stateDisk) error {
+	stateBytes, err := marshalState(next)
+	if err != nil {
+		return err
+	}
+	statePath := filepath.Join(s.dir, stateFilename)
+	if err := s.fs.writeAtomic(s.dir, statePath, stateBytes); err != nil {
+		return fmt.Errorf("commit subscription state: %w", err)
+	}
+	if err := s.fs.syncDir(s.dir); err != nil {
+		s.state = next
+		return fmt.Errorf("sync data dir after state commit: %w", err)
+	}
+	s.state = next
 	return nil
+}
+
+func (s *Store) cleanupOrphansLocked(keepGen string) {
+	entries, err := os.ReadDir(s.dir)
+	if err != nil {
+		return
+	}
+	for _, entry := range entries {
+		if entry.IsDir() {
+			continue
+		}
+		name := entry.Name()
+		if strings.HasPrefix(name, tmpPrefix) {
+			_ = os.Remove(filepath.Join(s.dir, name))
+			continue
+		}
+		if strings.HasPrefix(name, genPrefix) && strings.HasSuffix(name, genSuffix) && name != keepGen {
+			_ = os.Remove(filepath.Join(s.dir, name))
+		}
+	}
 }
 
 func (s *Store) statusLocked() Status {
 	st := Status{
 		Published:         s.hasFile,
-		Active:            s.hasFile && s.meta.Active && s.meta.Token != "",
+		Active:            s.hasFile && s.state.Active && s.state.Token != "",
 		BaseURLConfigured: s.baseURL != "",
-		PublishedAt:       s.meta.PublishedAt,
-		UpdatedAt:         s.meta.UpdatedAt,
-		Revision:          s.meta.Revision,
-		SizeBytes:         s.meta.SizeBytes,
-		SHA256:            s.meta.SHA256,
+		PublishedAt:       s.state.PublishedAt,
+		UpdatedAt:         s.state.UpdatedAt,
+		Revision:          s.state.Revision,
+		SizeBytes:         s.state.SizeBytes,
+		SHA256:            s.state.SHA256,
 	}
 	if st.Active {
-		st.Path = "/sub/" + s.meta.Token
+		st.Path = "/sub/" + s.state.Token
 		if s.baseURL != "" {
 			st.URL = s.baseURL + st.Path
 		} else {
@@ -290,6 +440,14 @@ func (s *Store) statusLocked() Status {
 		}
 	}
 	return st
+}
+
+func marshalState(st stateDisk) ([]byte, error) {
+	b, err := json.MarshalIndent(st, "", "  ")
+	if err != nil {
+		return nil, fmt.Errorf("marshal subscription state: %w", err)
+	}
+	return append(b, '\n'), nil
 }
 
 func generateToken() (string, error) {
@@ -301,7 +459,7 @@ func generateToken() (string, error) {
 }
 
 func atomicWriteFile(dir, targetPath string, data []byte) error {
-	f, err := os.CreateTemp(dir, ".nas-sub-*.tmp")
+	f, err := os.CreateTemp(dir, tmpPrefix+"*.tmp")
 	if err != nil {
 		return err
 	}
@@ -333,4 +491,13 @@ func atomicWriteFile(dir, targetPath string, data []byte) error {
 	}
 	cleanup = false
 	return nil
+}
+
+func syncDirectory(dir string) error {
+	d, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = d.Close() }()
+	return d.Sync()
 }

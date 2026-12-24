@@ -41,7 +41,16 @@
       "reenable": "Mint New Link",
       "revoke": "Revoke Link",
       "confirmRotate": "Rotate token now? The old URL stops working immediately and OpenClash / Stash must be updated.",
-      "confirmRevoke": "Revoke subscription link? Clients will immediately be denied access."
+      "confirmRevoke": "Revoke subscription link? Clients will immediately be denied access.",
+      "scopeNote": "Note: mihomo -t verifies YAML syntax, schema, references, and built-in geodata offline; it does not test whether upstream subscription URLs or proxy nodes are online.",
+      "loadToEditor": "Load Published into Editor",
+      "loadingToEditor": "Loading published config…",
+      "loadHint": "When opening from another browser or device, load the currently published NAS YAML directly into the visual editor without copying manually.",
+      "loadConfirmTitle": "Replace Current Editor Draft?",
+      "loadConfirmMessage": "Your local browser draft differs from the published NAS config (rev #{{rev}}). Loading it will overwrite unsaved edits in the visual editor. Continue?",
+      "loadConfirmButton": "Load & Replace",
+      "loadSuccess": "Loaded published config (rev #{{rev}}) from NAS into the visual editor",
+      "loadParseFailed": "Failed to parse published YAML: {{message}}"
     }
   },
   "nav": {

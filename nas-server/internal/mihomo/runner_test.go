@@ -168,3 +168,49 @@ exit 0
 		t.Fatalf("expected timeout error, got %v", err)
 	}
 }
+
+func TestValidateBoundsOutputDuringCaptureAndMinimalEnv(t *testing.T) {
+	dir := t.TempDir()
+	envFile := filepath.Join(dir, "child.env")
+	t.Setenv("NAS_AUTH_PASSWORD", "DO_NOT_INHERIT_PW")
+	t.Setenv("NAS_SESSION_SECRET", "DO_NOT_INHERIT_SECRET")
+	t.Setenv("NAS_DATA_DIR", "/data-should-not-leak")
+
+	stub := filepath.Join(dir, "mihomo")
+	// Emit >256 KiB to both stdout and stderr; limitedBuffer must cap capture without stalling child.
+	script := `#!/bin/sh
+env > "` + envFile + `"
+dd if=/dev/zero bs=1024 count=256 2>/dev/null | tr '\0' 'A'
+dd if=/dev/zero bs=1024 count=256 2>/dev/null | tr '\0' 'B' >&2
+exit 0
+`
+	if err := os.WriteFile(stub, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	r := NewExecRunner(stub, "", 5*time.Second, 1)
+	res, err := r.Validate(context.Background(), []byte("mode: rule\n"))
+	if err != nil {
+		t.Fatalf("Validate error: %v", err)
+	}
+	if !strings.HasSuffix(res.Stdout, "… [truncated]") || len(res.Stdout) > maxOutputBytes+64 {
+		t.Fatalf("stdout was not bounded during capture: len=%d", len(res.Stdout))
+	}
+	if !strings.HasSuffix(res.Stderr, "… [truncated]") || len(res.Stderr) > maxOutputBytes+64 {
+		t.Fatalf("stderr was not bounded during capture: len=%d", len(res.Stderr))
+	}
+
+	envBytes, err := os.ReadFile(envFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, line := range strings.Split(strings.TrimSpace(string(envBytes)), "\n") {
+		k, _, _ := strings.Cut(line, "=")
+		switch k {
+		case "HOME", "TMPDIR", "PATH", "PWD", "SHLVL", "_":
+			// allowed (PWD/SHLVL/_ may be added by /bin/sh stub itself)
+		default:
+			t.Errorf("unexpected env var inherited by child: %q", line)
+		}
+	}
+}

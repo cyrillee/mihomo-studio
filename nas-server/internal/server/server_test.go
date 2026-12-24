@@ -179,6 +179,7 @@ func TestAuthProtectsPagesAssetsAndAPI(t *testing.T) {
 		{http.MethodPost, "/api/v1/mihomo/validate"},
 		{http.MethodGet, "/api/v1/geosite"},
 		{http.MethodGet, "/api/v1/local-sub"},
+		{http.MethodGet, "/api/v1/local-sub/content"},
 		{http.MethodPost, "/api/v1/local-sub/publish"},
 		{http.MethodPost, "/api/v1/local-sub/rotate"},
 		{http.MethodPost, "/api/v1/local-sub/revoke"},
@@ -354,6 +355,22 @@ func TestSubscriptionPublishValidationPreservationIsolationAndLogs(t *testing.T)
 		t.Fatalf("unexpected Content-Type: %q", w.Header().Get("Content-Type"))
 	}
 
+	// 2b. Second-browser authenticated admin load via GET /api/v1/local-sub/content (no subscription token required)
+	contentReq := httptest.NewRequest(http.MethodGet, "http://nas.local:8080/api/v1/local-sub/content", nil)
+	contentReq.AddCookie(cookie)
+	w = httptest.NewRecorder()
+	rig.admin.ServeHTTP(w, contentReq)
+	if w.Code != http.StatusOK {
+		t.Fatalf("admin load published content status=%d body=%s", w.Code, w.Body.String())
+	}
+	var loaded substore.PublishedContent
+	if err := json.Unmarshal(w.Body.Bytes(), &loaded); err != nil {
+		t.Fatalf("decode published content: %v", err)
+	}
+	if loaded.Config != yamlV1 || loaded.Revision != 1 {
+		t.Fatalf("loaded published content mismatch: %+v", loaded)
+	}
+
 	// 3. Publish INVALID YAML -> 422 with preservedPrevious=true; old published YAML stays untouched!
 	badYAML := "mode: invalid\nsecret: BAD_YAML_SECRET_999\n"
 	badBody, _ := json.Marshal(map[string]string{"config": badYAML})
@@ -429,6 +446,7 @@ func TestSubscriptionPublishValidationPreservationIsolationAndLogs(t *testing.T)
 		{http.MethodGet, "/assets/app.js"},
 		{http.MethodGet, "/healthz"},
 		{http.MethodGet, "/api/v1/local-sub"},
+		{http.MethodGet, "/api/v1/local-sub/content"},
 		{http.MethodPost, "/api/v1/local-sub/publish"},
 		{http.MethodPost, "/api/v1/local-sub/rotate"},
 		{http.MethodPost, "/api/v1/local-sub/revoke"},

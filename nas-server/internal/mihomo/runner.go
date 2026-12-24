@@ -72,13 +72,42 @@ func NewExecRunner(binaryPath, geodataDir string, timeout time.Duration, maxConc
 	}
 }
 
-const maxOutputBytes = 64 << 10 // 64 KiB
+const maxOutputBytes = 64 << 10 // 64 KiB per stream, enforced during capture
 
-func truncate(s string) string {
-	if len(s) <= maxOutputBytes {
-		return s
+// limitedBuffer caps captured subprocess output while streaming so a noisy or
+// pathological run cannot exhaust memory before exiting. Excess bytes are
+// discarded while returning len(p), nil so the child never stalls on a pipe.
+type limitedBuffer struct {
+	buf       bytes.Buffer
+	limit     int
+	truncated bool
+}
+
+func newLimitedBuffer(limit int) *limitedBuffer {
+	return &limitedBuffer{limit: limit}
+}
+
+func (l *limitedBuffer) Write(p []byte) (int, error) {
+	origLen := len(p)
+	if l.buf.Len() < l.limit {
+		remain := l.limit - l.buf.Len()
+		if len(p) > remain {
+			_, _ = l.buf.Write(p[:remain])
+			l.truncated = true
+		} else {
+			_, _ = l.buf.Write(p)
+		}
+	} else if len(p) > 0 {
+		l.truncated = true
 	}
-	return s[:maxOutputBytes] + "\n… [truncated]"
+	return origLen, nil
+}
+
+func (l *limitedBuffer) String() string {
+	if !l.truncated {
+		return l.buf.String()
+	}
+	return l.buf.String() + "\n… [truncated]"
 }
 
 func resolveBinary(configured string) (string, error) {
@@ -150,7 +179,7 @@ func stageGeodata(geodataDir, workDir string) {
 }
 
 // minimalEnv returns a stripped environment so server secrets (NAS_AUTH_PASSWORD,
-// NAS_SESSION_SECRET, etc.) are never exposed to the mihomo subprocess.
+// NAS_SESSION_SECRET, NAS_DATA_DIR, etc.) are never exposed to the mihomo subprocess.
 func minimalEnv(workDir string) []string {
 	return []string{
 		"HOME=" + workDir,
@@ -164,9 +193,10 @@ func runCommand(ctx context.Context, workDir, binaryPath string, args ...string)
 	cmd.Dir = workDir
 	cmd.Env = minimalEnv(workDir)
 
-	var outBuf, errBuf bytes.Buffer
-	cmd.Stdout = &outBuf
-	cmd.Stderr = &errBuf
+	outBuf := newLimitedBuffer(maxOutputBytes)
+	errBuf := newLimitedBuffer(maxOutputBytes)
+	cmd.Stdout = outBuf
+	cmd.Stderr = errBuf
 
 	err = cmd.Run()
 	stdout = outBuf.String()
@@ -221,8 +251,8 @@ func (r *ExecRunner) Validate(ctx context.Context, config []byte) (Result, error
 	stdout, stderr, exitCode, err := runCommand(runCtx, dir, binary, "-t", "-d", dir, "-f", path)
 	duration := r.now().Sub(start)
 
-	cleanStdout := truncate(SanitizeOutput(stdout, dir))
-	cleanStderr := truncate(SanitizeOutput(stderr, dir))
+	cleanStdout := SanitizeOutput(stdout, dir)
+	cleanStderr := SanitizeOutput(stderr, dir)
 
 	// Mihomo v1.19 logs via logrus to os.Stdout by default, while some fatal
 	// errors or older builds write to os.Stderr. Parse both streams.
