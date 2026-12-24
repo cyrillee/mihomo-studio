@@ -233,7 +233,17 @@ export class MihomoYAMLImporter implements IImporter {
     ].forEach(assignIfPresent);
 
     // TUN config
-    if (parsed.tun) {
+    if (parsed.tun && typeof parsed.tun === 'object') {
+      const tunKnown = new Set([
+        'enable', 'stack', 'dns-mode', 'device', 'dns-hijack', 'auto-route',
+        'auto-redirect', 'auto-detect-interface', 'strict-route', 'mtu', 'gso',
+        'gso-max-size', 'inet6-address', 'udp-timeout', 'iproute2-table-index',
+        'iproute2-rule-index', 'endpoint-independent-nat', 'route-address-set',
+        'route-exclude-address-set', 'route-address', 'route-exclude-address',
+        'include-interface', 'exclude-interface', 'include-uid', 'include-uid-range',
+        'exclude-uid', 'exclude-uid-range', 'include-mac-address', 'exclude-mac-address',
+        'include-android-user', 'include-package', 'exclude-package',
+      ]);
       general.tun = {
         enable: parsed.tun.enable || false,
         stack: parsed.tun.stack,
@@ -268,6 +278,13 @@ export class MihomoYAMLImporter implements IImporter {
         'include-package': parsed.tun['include-package'],
         'exclude-package': parsed.tun['exclude-package'],
       };
+      // Preserve any unmodelled advanced TUN keys (e.g. inet4-address,
+      // auto-redirect-input-mark, disable-icmp-forwarding) verbatim.
+      for (const [k, v] of Object.entries(parsed.tun)) {
+        if (!tunKnown.has(k) && v !== undefined && v !== null) {
+          (general.tun as any)[k] = v;
+        }
+      }
       // Drop keys the document never set so the IR holds exactly what was
       // there (and a re-export does not grow lines).
       for (const k of Object.keys(general.tun as object)) {
@@ -283,7 +300,16 @@ export class MihomoYAMLImporter implements IImporter {
       enable: parsed.dns?.enable !== undefined ? parsed.dns.enable : false,
     };
 
-    if (!parsed.dns) return dns;
+    if (!parsed.dns || typeof parsed.dns !== 'object') return dns;
+
+    const dnsKnown = new Set([
+      'enable', 'ipv6', 'enhanced-mode', 'fake-ip-range', 'fake-ip-filter',
+      'default-nameserver', 'nameserver', 'fallback', 'fallback-filter',
+      'nameserver-policy', 'listen', 'prefer-h3', 'cache-algorithm',
+      'fake-ip-range6', 'fake-ip-filter-mode', 'fake-ip-ttl', 'use-hosts',
+      'use-system-hosts', 'respect-rules', 'proxy-server-nameserver',
+      'direct-nameserver', 'direct-nameserver-follow-policy', 'fallback-lazy-query',
+    ]);
 
     if (parsed.dns.ipv6 !== undefined) dns.ipv6 = parsed.dns.ipv6;
     if (parsed.dns['enhanced-mode']) dns['enhanced-mode'] = parsed.dns['enhanced-mode'];
@@ -316,6 +342,13 @@ export class MihomoYAMLImporter implements IImporter {
     }
     if (parsed.dns['fallback-lazy-query'] !== undefined) {
       dns['fallback-lazy-query'] = parsed.dns['fallback-lazy-query'];
+    }
+
+    // Preserve any unmodelled advanced DNS keys (e.g. proxy-server-nameserver-policy) verbatim.
+    for (const [k, v] of Object.entries(parsed.dns)) {
+      if (!dnsKnown.has(k) && v !== undefined && v !== null) {
+        (dns as any)[k] = v;
+      }
     }
 
     return dns;

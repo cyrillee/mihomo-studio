@@ -3,6 +3,12 @@
     "title": "Mihomo Studio",
     "subtitle": "Visual configuration studio for Mihomo"
   },
+  "nas": {
+    "subtitle": "NAS Local Visual Editor & Real Mihomo Kernel Validation",
+    "signOutTitle": "Sign out of this local access session",
+    "localModeTitle": "NAS Local Mode (No Database / Browser Local Drafts)",
+    "localModeIntro": "Drafts are auto-saved in your browser with full YAML import/export, multi-source HTTP proxy-providers, and unknown field preservation. Use Kernel Validate in the preview pane to run real mihomo -t verification without running a proxy."
+  },
   "nav": {
     "home": "Home"
   },
@@ -2405,17 +2411,25 @@
     "copied": "Copied!",
     "newConfigName": "Untitled",
     "notSavedYet": "Not saved to your account",
+    "localDraft": "Browser local draft (auto-saved)",
     "signInRequired": "This config lives in your account. Sign in from the home page to open it.",
     "validate": {
-      "button": "Validate",
-      "title": "Run this config through a real mihomo binary on the server",
-      "running": "validating…",
-      "valid": "server check passed · {{s}}s",
-      "validTitle": "config passed mihomo -t on the server",
+      "button": "Kernel Validate",
+      "title": "Run real mihomo -t binary validation on the server (distinct from frontend checks)",
+      "titleWithVersion": "Run real mihomo -t validation ({{version}}) — distinct from frontend checks",
+      "kernelBadge": "Real Kernel (mihomo -t)",
+      "running": "Validating…",
+      "runningDetail": "Running mihomo -t in an isolated temporary directory…",
+      "valid": "Real kernel passed · {{s}}s",
+      "validTitle": "Config passed real mihomo -t on the server",
       "invalidMore": "{{count}} more",
-      "invalid": "mihomo rejected ({{count}})",
-      "unavailable": "no mihomo on this deployment — local checks only",
-      "error": "validate failed: {{message}}"
+      "invalid": "Real kernel rejected ({{count}})",
+      "unavailable": "Mihomo kernel unavailable — frontend checks only",
+      "frontendOnlyNote": "Frontend checks do not replace real mihomo -t validation",
+      "error": "Validate failed: {{message}}",
+      "stale": "Config changed — re-validate to refresh",
+      "showOutput": "Show sanitized kernel output",
+      "hideOutput": "Hide kernel output"
     },
     "generate": "Generate a secure value",
     "generateOverwriteTitle": "Replace the current value?",
@@ -3411,6 +3425,7 @@
     "validation": {
       "allClear": "No problems found.",
       "error": "Errors",
+      "frontendNotice": "Frontend static checks (in-browser rules only). Use Kernel Validate in the preview pane to run real mihomo -t verification.",
       "info": "Info",
       "pemInvalid": "PEM Invalid",
       "portInvalid": "Port Invalid",

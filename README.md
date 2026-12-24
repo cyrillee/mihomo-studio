@@ -116,6 +116,8 @@ make vet         # go vet
 - **Images**: the backend uses a `distroless/static` multi-stage build, with an
   optional baked-in `mihomo` binary (`--build-arg MIHOMO_VERSION=v1.19.x`) to
   enable real-binary validation.
+- **Single-container NAS Local Mode (no DB / no OAuth)**: see [README.nas.zh-CN.md](README.nas.zh-CN.md),
+  `deploy/nas.Dockerfile`, and `docker-compose.nas.yml`.
 
 ## API overview
 

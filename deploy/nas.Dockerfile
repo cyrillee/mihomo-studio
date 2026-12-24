@@ -1,0 +1,112 @@
+# syntax=docker/dockerfile:1
+
+# Single-container Mihomo Studio (NAS Local Editor + Real Mihomo Kernel Validation)
+# Target hardware: Synology DS224+ (Intel Celeron J4125, linux/amd64 without AVX2)
+#
+# - No PostgreSQL, no GitHub OAuth, no running proxy service, no TUN device.
+# - Serves original Mihomo Studio UI (Chinese default, browser local drafts)
+#   plus same-origin password gate and hardened `mihomo -t` validation.
+# - Runtime image is distroless non-root with no shell.
+
+ARG MIHOMO_VERSION=v1.19.35
+ARG MIHOMO_FLAVOR=linux-amd64-compatible
+ARG GEODATA_TAG=latest
+
+# ---- Stage 1: Build Frontend SPA in NAS Local Mode -------------------------
+FROM --platform=$BUILDPLATFORM node:22-alpine AS web-build
+
+WORKDIR /app
+
+COPY package.json package-lock.json ./
+RUN npm ci
+
+COPY index.html tsconfig.json tsconfig.node.json vite.config.ts tailwind.config.js postcss.config.js ./
+COPY public ./public
+COPY src ./src
+
+# Empty VITE_API_BASE_URL ensures all API requests use same-origin relative paths (/api/...).
+# VITE_LOCAL_MODE=true hides GitHub OAuth sign-in, cloud library, and share links.
+ENV VITE_API_BASE_URL="" \
+    VITE_LOCAL_MODE="true" \
+    VITE_GITHUB_CLIENT_ID="" \
+    VITE_OAUTH_REDIRECT_URI=""
+
+RUN npm run build
+
+# ---- Stage 2: Build Zero-Dependency Static Go NAS Server -------------------
+FROM --platform=$BUILDPLATFORM golang:1.24-alpine AS server-build
+
+WORKDIR /src/nas-server
+
+COPY nas-server/ ./
+
+RUN CGO_ENABLED=0 GOOS=linux GOARCH=amd64 \
+    go build -trimpath -ldflags="-s -w" -o /out/nas-server .
+
+# ---- Stage 3: Fetch Pinned Mihomo v1.19.35 (amd64-compatible) + Geodata ----
+FROM --platform=$BUILDPLATFORM alpine:3.21 AS mihomo-assets
+
+ARG MIHOMO_VERSION
+ARG MIHOMO_FLAVOR
+ARG GEODATA_TAG
+
+RUN apk add --no-cache ca-certificates curl gzip coreutils \
+ && mkdir -p /out/bin /out/geodata \
+ && curl -fsSL --retry 5 --retry-delay 5 --retry-all-errors \
+      "https://github.com/MetaCubeX/mihomo/releases/download/${MIHOMO_VERSION}/mihomo-${MIHOMO_FLAVOR}-${MIHOMO_VERSION}.gz" \
+      -o /tmp/mihomo.gz \
+ && gzip -t /tmp/mihomo.gz \
+ && gzip -d /tmp/mihomo.gz \
+ && chmod 0755 /tmp/mihomo \
+ && mv /tmp/mihomo /out/bin/mihomo
+
+# Download required geodata so `mihomo -t` validates GEOIP / GEOSITE / IP-ASN
+# rules completely offline without trying to download assets during validation.
+RUN set -eu; \
+    base="https://github.com/MetaCubeX/meta-rules-dat/releases/download/${GEODATA_TAG}"; \
+    fetch_verified() { \
+      remote="$1"; \
+      local_name="$2"; \
+      curl -fsSL --retry 5 --retry-delay 5 --retry-all-errors "${base}/${remote}" -o "/tmp/${remote}"; \
+      curl -fsSL --retry 5 --retry-delay 5 --retry-all-errors "${base}/${remote}.sha256sum" -o "/tmp/${remote}.sha256sum"; \
+      (cd /tmp && sha256sum -c "${remote}.sha256sum"); \
+      mv "/tmp/${remote}" "/out/geodata/${local_name}"; \
+      rm -f "/tmp/${remote}.sha256sum"; \
+    }; \
+    fetch_verified "country.mmdb" "country.mmdb"; \
+    fetch_verified "geoip.dat" "geoip.dat"; \
+    fetch_verified "geosite.dat" "geosite.dat"; \
+    fetch_verified "GeoLite2-ASN.mmdb" "ASN.mmdb"
+
+# ---- Stage 4: Minimal Distroless Non-Root Runtime --------------------------
+FROM --platform=linux/amd64 gcr.io/distroless/static-debian12:nonroot
+
+ARG MIHOMO_VERSION
+
+LABEL org.opencontainers.image.title="Mihomo Studio (NAS Local Editor)" \
+      org.opencontainers.image.description="Single-container Mihomo visual config editor with real mihomo -t validation for linux/amd64 NAS" \
+      org.opencontainers.image.licenses="MIT" \
+      org.opencontainers.image.mihomo_version="${MIHOMO_VERSION}"
+
+COPY --from=server-build /out/nas-server /usr/local/bin/nas-server
+COPY --from=mihomo-assets /out/bin/mihomo /usr/local/bin/mihomo
+COPY --from=mihomo-assets /out/geodata/ /usr/local/share/mihomo/
+COPY --from=web-build /app/dist/ /srv/www/
+
+# Non-secret defaults only. NAS_AUTH_PASSWORD MUST be supplied at runtime via env.
+ENV PORT="8080" \
+    NAS_STATIC_DIR="/srv/www" \
+    MIHOMO_BINARY_PATH="/usr/local/bin/mihomo" \
+    MIHOMO_GEODATA_DIR="/usr/local/share/mihomo" \
+    MIHOMO_VALIDATE_TIMEOUT="10s" \
+    NAS_VALIDATE_MAX_BYTES="2097152" \
+    NAS_VALIDATE_MAX_CONCURRENCY="2"
+
+USER nonroot:nonroot
+
+EXPOSE 8080
+
+HEALTHCHECK --interval=30s --timeout=3s --start-period=5s --retries=3 \
+  CMD ["/usr/local/bin/nas-server", "-healthcheck"]
+
+ENTRYPOINT ["/usr/local/bin/nas-server"]

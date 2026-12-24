@@ -3,6 +3,12 @@
     "title": "Mihomo Studio",
     "subtitle": "可视化 Mihomo 配置工作台"
   },
+  "nas": {
+    "subtitle": "NAS 本地可视化配置与真实 Mihomo 内核校验",
+    "signOutTitle": "退出当前本地访问会话",
+    "localModeTitle": "NAS 本地模式（无数据库 / 浏览器本地草稿）",
+    "localModeIntro": "配置草稿自动保存在当前浏览器本地，支持 YAML 导入/导出、多 HTTP proxy-providers 订阅源与高级字段保留。点击右侧「内核校验」会调用容器内真实 mihomo -t 二进制校验，不运行代理服务。"
+  },
   "nav": {
     "home": "首页"
   },
@@ -2405,17 +2411,25 @@
     "copied": "已复制!",
     "newConfigName": "未命名",
     "notSavedYet": "尚未保存到账户",
+    "localDraft": "浏览器本地草稿（自动保存）",
     "signInRequired": "该配置保存在你的账户中，请先在首页登录后再打开。",
     "validate": {
-      "button": "真实校验",
-      "title": "在服务端用真实 mihomo 二进制校验当前配置",
-      "running": "校验中…",
-      "valid": "服务端校验通过 · {{s}}s",
+      "button": "内核校验",
+      "title": "在服务端调用真实 mihomo -t 二进制校验当前配置（区别于前端表单检查）",
+      "titleWithVersion": "调用真实内核（{{version}}）执行 mihomo -t 校验（区别于前端检查）",
+      "kernelBadge": "真实内核校验 (mihomo -t)",
+      "running": "内核校验中…",
+      "runningDetail": "正在隔离临时目录中执行 mihomo -t…",
+      "valid": "真实内核校验通过 · {{s}}s",
       "validTitle": "服务端真实 mihomo -t 校验通过",
       "invalidMore": "等共 {{count}} 条",
-      "invalid": "被 mihomo 拒绝（{{count}}）",
-      "unavailable": "此部署未配置 mihomo——仅本地检查",
-      "error": "校验失败：{{message}}"
+      "invalid": "真实内核拒绝（{{count}} 条错误）",
+      "unavailable": "后端 Mihomo 内核不可用——当前仅前端检查",
+      "frontendOnlyNote": "前端检查不等同于真实 mihomo -t 内核校验",
+      "error": "校验请求失败：{{message}}",
+      "stale": "配置已修改，建议重新校验",
+      "showOutput": "展开脱敏后的内核输出",
+      "hideOutput": "收起内核输出"
     },
     "generate": "生成安全随机值",
     "generateOverwriteTitle": "替换当前值？",
@@ -3411,6 +3425,7 @@
     "validation": {
       "allClear": "未发现问题。",
       "error": "错误",
+      "frontendNotice": "前端静态检查（浏览器实时规则检查）；如需真实内核校验，请点击右侧预览区「内核校验」执行 mihomo -t。",
       "info": "提示",
       "pemInvalid": "PEM Invalid",
       "portInvalid": "Port Invalid",

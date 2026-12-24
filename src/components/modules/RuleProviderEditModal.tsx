@@ -5,6 +5,7 @@ import { useTranslation } from 'react-i18next';
 import { useIRStore } from '../../store/irStore';
 import { Select } from '../common/Select';
 import { CancelButton, PrimaryButton } from '../common/DialogButtons';
+import { RULE_PROVIDER_FIELDS, unmodelledKeys } from '../../core/ir';
 import type { RuleProvider } from '../../core/ir';
 
 interface RuleProviderEditModalProps {
@@ -171,7 +172,11 @@ export function RuleProviderEditModal({
       return;
     }
 
-    const next: RuleProvider = { type, behavior };
+    const next: RuleProvider = {
+      ...unmodelledKeys(provider as Record<string, any>, RULE_PROVIDER_FIELDS),
+      type,
+      behavior,
+    };
 
     // Not `if (useFormat)` alone: the toggle survives a switch to `inline`,
     // where the control is no longer on screen to turn off, and would emit a

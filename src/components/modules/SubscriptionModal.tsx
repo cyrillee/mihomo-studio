@@ -17,6 +17,7 @@ import { useIRStore } from '../../store/irStore';
 import { useRemoteFetch } from '../../hooks/useRemoteFetch';
 import { Toggle } from '../common/Toggle';
 import { CancelButton, PrimaryButton } from '../common/DialogButtons';
+import { IS_LOCAL_MODE } from '../../config/mode';
 
 interface SubscriptionModalProps {
   isOpen: boolean;
@@ -304,24 +305,26 @@ export function SubscriptionModal({ isOpen, onClose }: SubscriptionModalProps) {
               </div>
 
               {/* Where the request is made from */}
-              <div className="flex items-start justify-between gap-4">
-                <div>
-                  <p className="text-sm font-medium text-gray-700 dark:text-gray-300">
-                    {t('remoteFetch.viaServer')}
-                  </p>
-                  <p className="text-xs text-gray-500 dark:text-gray-400 mt-1">
-                    {canUseServer
-                      ? t('remoteFetch.viaServerHint')
-                      : t('remoteFetch.signInForServer')}
-                  </p>
+              {!IS_LOCAL_MODE && (
+                <div className="flex items-start justify-between gap-4">
+                  <div>
+                    <p className="text-sm font-medium text-gray-700 dark:text-gray-300">
+                      {t('remoteFetch.viaServer')}
+                    </p>
+                    <p className="text-xs text-gray-500 dark:text-gray-400 mt-1">
+                      {canUseServer
+                        ? t('remoteFetch.viaServerHint')
+                        : t('remoteFetch.signInForServer')}
+                    </p>
+                  </div>
+                  <Toggle
+                    checked={viaServer}
+                    onChange={setViaServer}
+                    disabled={!canUseServer}
+                    aria-label={t('remoteFetch.viaServer')}
+                  />
                 </div>
-                <Toggle
-                  checked={viaServer}
-                  onChange={setViaServer}
-                  disabled={!canUseServer}
-                  aria-label={t('remoteFetch.viaServer')}
-                />
-              </div>
+              )}
             </div>
           )}
 

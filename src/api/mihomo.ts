@@ -52,12 +52,22 @@ export function formatDurationSeconds(ms: number): string {
   return (Math.round(ms / 100) / 10).toFixed(1);
 }
 
+// Extracts a concise version tag (e.g. "v1.19.35") from the raw first line of
+// `mihomo -v` ("Mihomo Meta v1.19.35 linux amd64 with go1.24..."), falling back
+// to the trimmed raw string when no semver tag is present.
+export function formatMihomoVersion(raw: string): string {
+  const trimmed = raw.trim();
+  const match = trimmed.match(/\bv\d+\.\d+\.\d+(?:[-+][A-Za-z0-9.-]+)?\b/);
+  return match ? match[0] : trimmed;
+}
+
 export async function validateWithMihomo(config: string): Promise<ValidateOutcome> {
   let response: Response;
   try {
     response = await fetch(`${API_BASE_URL}/api/v1/mihomo/validate`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', ...authHeaders() },
+      credentials: 'same-origin',
       body: JSON.stringify({ config }),
     });
   } catch {
@@ -91,10 +101,10 @@ export async function validateWithMihomo(config: string): Promise<ValidateOutcom
   if (code === 'unavailable') {
     return { kind: 'unavailable', reason: message };
   }
-  if (code === 'unauthorized') {
+  if (code === 'unauthorized' || response.status === 401) {
     return { kind: 'error', message: 'sign-in required' };
   }
-  if (code === 'rate_limited') {
+  if (code === 'rate_limited' || response.status === 429) {
     return { kind: 'error', message: message || 'rate limited' };
   }
   return { kind: 'error', message };
@@ -104,11 +114,26 @@ export async function fetchMihomoVersion(): Promise<string | null> {
   try {
     const response = await fetch(`${API_BASE_URL}/api/v1/mihomo/version`, {
       headers: authHeaders(),
+      credentials: 'same-origin',
     });
     if (!response.ok) return null;
     const body = (await response.json()) as { version?: string };
     return body.version ?? null;
   } catch {
     return null;
+  }
+}
+
+export async function logoutLocalSession(): Promise<void> {
+  try {
+    await fetch(`${API_BASE_URL}/api/v1/local-auth/logout`, {
+      method: 'POST',
+      credentials: 'same-origin',
+    });
+  } catch {
+    // Redirect to /login regardless so the gate re-verifies the session.
+  }
+  if (typeof window !== 'undefined') {
+    window.location.replace('/login');
   }
 }

@@ -1,0 +1,140 @@
+name: Build & Publish NAS Local Editor Image (linux/amd64)
+
+on:
+  workflow_dispatch:
+    inputs:
+      image_tag:
+        description: "Version tag for GHCR image and tar artifact (e.g. nas-v1.19.35)"
+        required: true
+        default: "nas-v1.19.35"
+        type: string
+      publish_ghcr:
+        description: "Push verified image to GHCR (ghcr.io/<owner>/<repo>)"
+        required: false
+        default: true
+        type: boolean
+      upload_tar_artifact:
+        description: "Export downloadable docker image .tar.gz artifact for Synology NAS import"
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: nas-image-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-test-publish:
+    name: Test, Build (linux/amd64), Smoke & Publish
+    runs-on: ubuntu-latest
+    env:
+      MIHOMO_VERSION: v1.19.35
+      MIHOMO_FLAVOR: linux-amd64-compatible
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+
+      - name: Setup Go 1.24
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.24"
+
+      - name: Install frontend dependencies & run Vitest suite
+        run: |
+          npm ci
+          npm test
+
+      - name: Verify frontend TypeScript & Vite production build (NAS local mode)
+        env:
+          VITE_LOCAL_MODE: "true"
+          VITE_API_BASE_URL: ""
+          VITE_GITHUB_CLIENT_ID: ""
+          VITE_OAUTH_REDIRECT_URI: ""
+        run: npm run build
+
+      - name: Run NAS backend Go vet & race tests
+        working-directory: nas-server
+        run: |
+          go vet ./...
+          go test -v -race ./...
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Compute image metadata
+        id: meta
+        run: |
+          REPO_LOWER="$(echo "${GITHUB_REPOSITORY}" | tr '[:upper:]' '[:lower:]')"
+          SHORT_SHA="$(echo "${GITHUB_SHA}" | cut -c1-12)"
+          SAFE_TAG="$(echo "${{ inputs.image_tag }}" | tr -cd 'A-Za-z0-9._-')"
+          if [ -z "${SAFE_TAG}" ]; then
+            echo "image_tag must not be empty after sanitization" >&2
+            exit 1
+          fi
+          echo "repo=${REPO_LOWER}" >> "$GITHUB_OUTPUT"
+          echo "short_sha=${SHORT_SHA}" >> "$GITHUB_OUTPUT"
+          echo "version_tag=${SAFE_TAG}" >> "$GITHUB_OUTPUT"
+          echo "sha_tag=sha-${SHORT_SHA}" >> "$GITHUB_OUTPUT"
+          echo "image_version=ghcr.io/${REPO_LOWER}:${SAFE_TAG}" >> "$GITHUB_OUTPUT"
+          echo "image_sha=ghcr.io/${REPO_LOWER}:sha-${SHORT_SHA}" >> "$GITHUB_OUTPUT"
+
+      - name: Build single-container linux/amd64 Docker image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: deploy/nas.Dockerfile
+          platforms: linux/amd64
+          load: true
+          push: false
+          build-args: |
+            MIHOMO_VERSION=${{ env.MIHOMO_VERSION }}
+            MIHOMO_FLAVOR=${{ env.MIHOMO_FLAVOR }}
+          tags: |
+            ${{ steps.meta.outputs.image_version }}
+            ${{ steps.meta.outputs.image_sha }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Run real container smoke test (auth, v1.19.35, valid & invalid YAML, secret redaction)
+        run: bash scripts/nas-smoke.sh "${{ steps.meta.outputs.image_version }}"
+
+      - name: Login to GitHub Container Registry (GITHUB_TOKEN)
+        if: ${{ inputs.publish_ghcr }}
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Push verified image tags to GHCR
+        if: ${{ inputs.publish_ghcr }}
+        run: |
+          docker push "${{ steps.meta.outputs.image_version }}"
+          docker push "${{ steps.meta.outputs.image_sha }}"
+
+      - name: Export docker image tarball for offline NAS import
+        if: ${{ inputs.upload_tar_artifact }}
+        run: |
+          mkdir -p dist-image
+          TAR_NAME="mihomo-studio-nas-linux-amd64-${{ steps.meta.outputs.version_tag }}-${{ steps.meta.outputs.short_sha }}.tar.gz"
+          docker save "${{ steps.meta.outputs.image_version }}" | gzip -9 > "dist-image/${TAR_NAME}"
+          sha256sum "dist-image/${TAR_NAME}" > "dist-image/${TAR_NAME}.sha256"
+          ls -lh dist-image/
+
+      - name: Upload docker image tarball artifact
+        if: ${{ inputs.upload_tar_artifact }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: mihomo-studio-nas-linux-amd64-${{ steps.meta.outputs.version_tag }}
+          path: dist-image/*
+          retention-days: 14

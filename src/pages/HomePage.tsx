@@ -1,9 +1,11 @@
 import { useEffect, useRef, useState } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
-import { RotateCw, MonitorSmartphone, Server, Waypoints } from 'lucide-react';
+import { RotateCw, MonitorSmartphone, Server, Waypoints, LogOut, ShieldCheck } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import type { ConfigSummary } from '../api';
+import { fetchMihomoVersion, formatMihomoVersion, logoutLocalSession } from '../api/mihomo';
 import * as anim from '../animation/tokens';
+import { IS_LOCAL_MODE } from '../config/mode';
 import { AccountMenu } from '../components/cloud/AccountMenu';
 import { ErrorNote } from '../components/cloud/ErrorNote';
 import { SubscriptionLinksModal } from '../components/cloud/SubscriptionLinksModal';
@@ -85,6 +87,18 @@ export function HomePage() {
   const user = useAuthStore((state) => state.user);
 
   const [linksFor, setLinksFor] = useState<ConfigSummary | null>(null);
+  const [kernelVersion, setKernelVersion] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!IS_LOCAL_MODE) return;
+    let cancelled = false;
+    void fetchMihomoVersion().then((v) => {
+      if (!cancelled) setKernelVersion(v);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   return (
     <div className="min-h-screen" style={{ backgroundColor: 'var(--bg-secondary)' }}>
@@ -101,85 +115,146 @@ export function HomePage() {
             {t('app.title')}
           </h1>
           <p className="text-sm mt-0.5" style={{ color: 'var(--text-secondary)' }}>
-            {t('app.subtitle')}
+            {IS_LOCAL_MODE ? t('nas.subtitle') : t('app.subtitle')}
           </p>
         </div>
 
         <div className="flex items-center gap-3">
-          {/* The avatar is the whole of the "you are signed in" signal in this
-              header, and it turns up a moment after the page does — the session
-              is confirmed by a request. Arriving under its own power is what
-              distinguishes that from a static part of the layout. */}
-          <AnimatePresence>
-            {status === 'authenticated' && (
-              <motion.div
-                key="account"
-                className="flex items-center gap-3"
-                initial={{ opacity: 0, scale: 0.9 }}
-                animate={{ opacity: 1, scale: 1 }}
-                exit={{ opacity: 0, scale: 0.9 }}
-                transition={{ duration: anim.DURATION.base, ease: anim.EASE_OUT }}
+          {IS_LOCAL_MODE ? (
+            <>
+              <motion.button
+                type="button"
+                onClick={() => void logoutLocalSession()}
+                className="flex items-center gap-1.5 px-3 py-2 rounded-md text-sm font-medium"
+                style={{ backgroundColor: 'var(--bg-tertiary)', color: 'var(--text-primary)' }}
+                whileHover={{ scale: 1.03, opacity: 0.9 }}
+                whileTap={{ scale: 0.97 }}
+                transition={{ duration: anim.DURATION.fast, ease: anim.EASE_OUT }}
+                title={t('nas.signOutTitle')}
               >
-                <AccountMenu login={user?.login ?? ''} avatarUrl={user?.avatar_url} size="lg" />
-                <div
-                  className="w-px h-6"
-                  style={{ backgroundColor: 'var(--border-color)' }}
-                  aria-hidden="true"
-                />
-              </motion.div>
-            )}
-          </AnimatePresence>
+                <LogOut size={15} />
+                <span className="hidden sm:inline">{t('auth.signOut')}</span>
+              </motion.button>
+              <div
+                className="w-px h-6"
+                style={{ backgroundColor: 'var(--border-color)' }}
+                aria-hidden="true"
+              />
+            </>
+          ) : (
+            <AnimatePresence>
+              {status === 'authenticated' && (
+                <motion.div
+                  key="account"
+                  className="flex items-center gap-3"
+                  initial={{ opacity: 0, scale: 0.9 }}
+                  animate={{ opacity: 1, scale: 1 }}
+                  exit={{ opacity: 0, scale: 0.9 }}
+                  transition={{ duration: anim.DURATION.base, ease: anim.EASE_OUT }}
+                >
+                  <AccountMenu login={user?.login ?? ''} avatarUrl={user?.avatar_url} size="lg" />
+                  <div
+                    className="w-px h-6"
+                    style={{ backgroundColor: 'var(--border-color)' }}
+                    aria-hidden="true"
+                  />
+                </motion.div>
+              )}
+            </AnimatePresence>
+          )}
           <LanguageSwitcher />
           <ThemeSwitcher />
         </div>
       </header>
 
       <main className="max-w-4xl mx-auto px-6 py-10">
-        {/* Three mutually exclusive bodies in one place: the session is still
-            settling, the library is ready, or nobody is signed in. mode="wait"
-            makes the outgoing one finish before the incoming one starts —
-            without it, "Signing in…" and the library would briefly occupy the
-            same space and the page would appear to stutter at the one moment
-            the user is waiting on it. */}
-        <AnimatePresence mode="wait">
-          {status === 'exchanging' || status === 'restoring' ? (
-            <motion.p
-              key="pending"
-              className="py-16 text-center text-base"
-              style={{ color: 'var(--text-secondary)' }}
-              variants={anim.fade}
-              initial="hidden"
-              animate="visible"
-              exit="exit"
+        {IS_LOCAL_MODE ? (
+          <motion.div
+            key="nas-local"
+            className="grid gap-5 md:grid-cols-2 items-start"
+            variants={anim.staggerContainer}
+            initial="hidden"
+            animate="visible"
+          >
+            <NewConfigCard />
+            <NewServerConfigCard />
+            <motion.section
+              variants={anim.fadeUp}
+              className="md:col-span-2 p-5 rounded-xl border space-y-2"
+              style={{
+                backgroundColor: 'var(--bg-primary)',
+                borderColor: 'var(--border-color)',
+              }}
             >
-              {status === 'exchanging' ? t('auth.signingIn') : t('auth.restoring')}
-            </motion.p>
-          ) : status === 'authenticated' ? (
-            <motion.div key="library" variants={anim.fade} initial="hidden" animate="visible" exit="exit">
-              <ConfigLibrary onLinks={setLinksFor} />
-            </motion.div>
-          ) : (
-            <motion.div
-              key="signed-out"
-              className="grid gap-5 md:grid-cols-2 items-start"
-              variants={anim.staggerContainer}
-              initial="hidden"
-              animate="visible"
-              exit="exit"
-            >
-              <NewConfigCard />
-              <NewServerConfigCard />
-              <SignInPanel />
-            </motion.div>
-          )}
-        </AnimatePresence>
+              <div className="flex items-center justify-between gap-3 flex-wrap">
+                <h2
+                  className="flex items-center gap-2 text-base font-semibold"
+                  style={{ color: 'var(--text-primary)' }}
+                >
+                  <ShieldCheck size={18} style={{ color: 'var(--accent)' }} />
+                  {t('nas.localModeTitle')}
+                </h2>
+                {kernelVersion && (
+                  <span
+                    className="px-2 py-0.5 rounded text-xs font-mono"
+                    style={{
+                      backgroundColor: 'var(--bg-tertiary)',
+                      color: 'var(--text-secondary)',
+                    }}
+                    title={kernelVersion}
+                  >
+                    Mihomo {formatMihomoVersion(kernelVersion)}
+                  </span>
+                )}
+              </div>
+              <p className="text-sm leading-relaxed" style={{ color: 'var(--text-secondary)' }}>
+                {t('nas.localModeIntro')}
+              </p>
+            </motion.section>
+          </motion.div>
+        ) : (
+          <AnimatePresence mode="wait">
+            {status === 'exchanging' || status === 'restoring' ? (
+              <motion.p
+                key="pending"
+                className="py-16 text-center text-base"
+                style={{ color: 'var(--text-secondary)' }}
+                variants={anim.fade}
+                initial="hidden"
+                animate="visible"
+                exit="exit"
+              >
+                {status === 'exchanging' ? t('auth.signingIn') : t('auth.restoring')}
+              </motion.p>
+            ) : status === 'authenticated' ? (
+              <motion.div key="library" variants={anim.fade} initial="hidden" animate="visible" exit="exit">
+                <ConfigLibrary onLinks={setLinksFor} />
+              </motion.div>
+            ) : (
+              <motion.div
+                key="signed-out"
+                className="grid gap-5 md:grid-cols-2 items-start"
+                variants={anim.staggerContainer}
+                initial="hidden"
+                animate="visible"
+                exit="exit"
+              >
+                <NewConfigCard />
+                <NewServerConfigCard />
+                <SignInPanel />
+              </motion.div>
+            )}
+          </AnimatePresence>
+        )}
       </main>
 
-      <SubscriptionLinksModal
-        isOpen={linksFor !== null}
-        onClose={() => setLinksFor(null)}
-        config={linksFor}
-      />
+      {!IS_LOCAL_MODE && (
+        <SubscriptionLinksModal
+          isOpen={linksFor !== null}
+          onClose={() => setLinksFor(null)}
+          config={linksFor}
+        />
+      )}
     </div>
   );
 }

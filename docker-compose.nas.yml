@@ -1,0 +1,64 @@
+# 群晖 DS224+ (Intel J4125 / linux/amd64) 单容器部署示例
+#
+# 特点：
+# - 仅提供 Mihomo Studio 原有可视化界面（默认中文、浏览器本地草稿）与真实 mihomo -t 内核校验
+# - 无需 PostgreSQL、无需 GitHub OAuth、不运行代理服务
+# - 不使用 host 网络、不开特权模式、不挂载 TUN 设备
+#
+# 使用方式：
+# 1. 在同目录创建 .env 文件，写入你自己的访问密码（切勿使用弱口令）：
+#      NAS_AUTH_PASSWORD=请替换为高强度随机密码
+#      # 可选：若希望同时校验用户名，取消下一行注释
+#      # NAS_AUTH_USERNAME=admin
+#      # 可选：固定会话签名密钥，容器重启后无需重新登录（建议 32 位以上随机字符串）
+#      # NAS_SESSION_SECRET=请替换为随机长字符串
+# 2. 启动：
+#      docker compose -f docker-compose.nas.yml up -d
+# 3. 浏览器访问：http://<你的NAS局域网IP>:18080
+
+services:
+  mihomo-studio-nas:
+    # 审查并通过 GitHub Actions 构建发布后，可直接使用 GHCR 镜像（或导入 Actions 产出的 tar 包）：
+    image: ${MIHOMO_STUDIO_IMAGE:-ghcr.io/cyrillee/mihomo-studio:nas-v1.19.35}
+    container_name: mihomo-studio-nas
+    platform: linux/amd64
+    restart: unless-stopped
+
+    # 仅映射 Web/API 同源端口（默认仅暴露宿主机 18080 -> 容器 8080，可按需修改左侧端口）
+    ports:
+      - "${NAS_PORT:-18080}:8080"
+
+    environment:
+      # 【必填】本地页面与 API 的同源访问密码；未设置时容器会拒绝启动，绝无硬编码默认密码
+      NAS_AUTH_PASSWORD: "${NAS_AUTH_PASSWORD:?请在 .env 或环境变量中设置 NAS_AUTH_PASSWORD}"
+      # 【可选】如需用户名 + 密码登录，设置此项；留空则仅需输入密码
+      NAS_AUTH_USERNAME: "${NAS_AUTH_USERNAME:-}"
+      # 【可选】会话签名密钥；留空则每次启动自动生成随机密钥
+      NAS_SESSION_SECRET: "${NAS_SESSION_SECRET:-}"
+      # 【可选】会话有效期（默认 24h）
+      NAS_SESSION_TTL: "${NAS_SESSION_TTL:-24h}"
+      # 【可选】Cookie Secure 标志：auto（HTTPS 自动开启，局域网 HTTP 可正常登录）| true | false
+      NAS_COOKIE_SECURE: "${NAS_COOKIE_SECURE:-auto}"
+      # 【可选】如前方有群晖反向代理，可填写代理 IP/CIDR（例如 172.16.0.0/12）以准确限流
+      TRUSTED_PROXIES: "${TRUSTED_PROXIES:-}"
+
+      # 真实 mihomo -t 校验资源上限（适配 DS224+ Intel J4125）
+      MIHOMO_VALIDATE_TIMEOUT: "${MIHOMO_VALIDATE_TIMEOUT:-10s}"
+      NAS_VALIDATE_MAX_BYTES: "${NAS_VALIDATE_MAX_BYTES:-2097152}"
+      NAS_VALIDATE_MAX_CONCURRENCY: "${NAS_VALIDATE_MAX_CONCURRENCY:-2}"
+      NAS_VALIDATE_RATE_LIMIT: "${NAS_VALIDATE_RATE_LIMIT:-20}"
+
+    # 最小权限加固：只读根文件系统、丢弃全部 Linux Capabilities、禁止提权
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+
+    # 仅提供内存临时目录供 mihomo -t 隔离校验并立即清理（禁止执行权限）
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=64m
+
+    # 轻量资源限制（按 DS224+ 内存情况可酌情调整）
+    mem_limit: 512m
+    pids_limit: 128

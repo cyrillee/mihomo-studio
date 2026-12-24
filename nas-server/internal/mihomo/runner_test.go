@@ -1,0 +1,170 @@
+package mihomo
+
+import (
+	"context"
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+)
+
+func TestValidateHardeningAndCleanup(t *testing.T) {
+	dir := t.TempDir()
+	geodataDir := filepath.Join(dir, "geodata")
+	if err := os.MkdirAll(geodataDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"country.mmdb", "geoip.dat", "geosite.dat", "ASN.mmdb"} {
+		if err := os.WriteFile(filepath.Join(geodataDir, name), []byte("stub"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Put a fake server password in the parent process environment and prove the child never sees it.
+	t.Setenv("NAS_AUTH_PASSWORD", "SUPER_SECRET_PARENT_PW")
+
+	argvFile := filepath.Join(dir, "argv")
+	envFile := filepath.Join(dir, "env")
+	geoCheckFile := filepath.Join(dir, "geocheck")
+	workDirFile := filepath.Join(dir, "workdir")
+	stub := filepath.Join(dir, "mihomo")
+	script := `#!/bin/sh
+printf '%s\n' "$@" > "` + argvFile + `"
+env > "` + envFile + `"
+pwd > "` + workDirFile + `"
+ls -1 "$3" > "` + geoCheckFile + `"
+printf 'configuration file %s test is successful\n' "$5"
+`
+	if err := os.WriteFile(stub, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	r := NewExecRunner(stub, geodataDir, 10*time.Second, 2)
+	res, err := r.Validate(context.Background(), []byte("mode: rule\n"))
+	if err != nil {
+		t.Fatalf("Validate error: %v", err)
+	}
+	if !res.Valid || res.ExitCode != 0 {
+		t.Fatalf("expected valid result, got %+v", res)
+	}
+
+	// Verify exact argument array: -t -d <dir> -f <dir>/config.yaml
+	argvRaw, err := os.ReadFile(argvFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	args := strings.Split(strings.TrimSpace(string(argvRaw)), "\n")
+	if len(args) != 5 || args[0] != "-t" || args[1] != "-d" || args[3] != "-f" || !strings.HasSuffix(args[4], "config.yaml") {
+		t.Fatalf("unexpected argv: %q", args)
+	}
+
+	// Verify temp directory was cleaned up after Validate returned.
+	workDirBytes, err := os.ReadFile(workDirFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	workDir := strings.TrimSpace(string(workDirBytes))
+	if _, err := os.Stat(workDir); !os.IsNotExist(err) {
+		t.Fatalf("expected temp dir %q to be deleted, stat err=%v", workDir, err)
+	}
+
+	// Verify geodata files were staged inside -d <dir>.
+	geoRaw, err := os.ReadFile(geoCheckFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"country.mmdb", "geoip.dat", "geosite.dat", "ASN.mmdb", "config.yaml"} {
+		if !strings.Contains(string(geoRaw), want) {
+			t.Errorf("staged workdir missing %q; contents:\n%s", want, string(geoRaw))
+		}
+	}
+
+	// Verify parent secret env var was NOT inherited by child process.
+	envRaw, err := os.ReadFile(envFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(envRaw), "SUPER_SECRET_PARENT_PW") || strings.Contains(string(envRaw), "NAS_AUTH_PASSWORD") {
+		t.Fatalf("child process leaked parent secret env:\n%s", string(envRaw))
+	}
+
+	// Verify stdout sanitized temp path.
+	if strings.Contains(res.Stdout, workDir) {
+		t.Fatalf("stdout leaked temp dir path: %s", res.Stdout)
+	}
+}
+
+func TestValidateParsesStdoutLogrusDiagnosticsAndRedactsSecrets(t *testing.T) {
+	dir := t.TempDir()
+	stub := filepath.Join(dir, "mihomo")
+	// Real mihomo v1.19 writes logrus errors to stdout!
+	script := `#!/bin/sh
+printf 'time="2026-12-24T00:00:00Z" level=error msg="Parse config error: yaml: line 14: bad provider https://sub.example.test/api?token=LEAK_ME_NOT"\n'
+printf 'configuration file %s test failed\n' "$5"
+exit 1
+`
+	if err := os.WriteFile(stub, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	r := NewExecRunner(stub, "", 10*time.Second, 2)
+	res, err := r.Validate(context.Background(), []byte("bad: ["))
+	if err != nil {
+		t.Fatalf("expected validation outcome without operational error, got %v", err)
+	}
+	if res.Valid || res.ExitCode != 1 {
+		t.Fatalf("expected valid=false exitCode=1, got %+v", res)
+	}
+	if len(res.Diagnostics) != 1 {
+		t.Fatalf("expected 1 diagnostic, got %+v", res.Diagnostics)
+	}
+	d := res.Diagnostics[0]
+	if d.Line != 14 || d.Severity != "error" {
+		t.Fatalf("unexpected diagnostic metadata: %+v", d)
+	}
+	if strings.Contains(d.Message, "LEAK_ME_NOT") || strings.Contains(res.Stdout, "LEAK_ME_NOT") {
+		t.Fatalf("subscription token leaked into diagnostic/stdout: %+v / %s", d, res.Stdout)
+	}
+}
+
+func TestValidateConcurrencyLimitAndTimeout(t *testing.T) {
+	dir := t.TempDir()
+	stub := filepath.Join(dir, "mihomo")
+	script := `#!/bin/sh
+sleep 1
+exit 0
+`
+	if err := os.WriteFile(stub, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	r := NewExecRunner(stub, "", 5*time.Second, 1)
+	r.acquireTimeout = 50 * time.Millisecond
+
+	var wg sync.WaitGroup
+	wg.Add(1)
+	started := make(chan struct{})
+	go func() {
+		defer wg.Done()
+		close(started)
+		_, _ = r.Validate(context.Background(), []byte("mode: rule\n"))
+	}()
+	<-started
+	time.Sleep(100 * time.Millisecond)
+
+	_, err := r.Validate(context.Background(), []byte("mode: rule\n"))
+	if !errors.Is(err, ErrBusy) {
+		t.Fatalf("expected ErrBusy when concurrency limit is saturated, got %v", err)
+	}
+	wg.Wait()
+
+	// Timeout enforcement
+	rShort := NewExecRunner(stub, "", 150*time.Millisecond, 1)
+	_, err = rShort.Validate(context.Background(), []byte("mode: rule\n"))
+	if err == nil || !strings.Contains(err.Error(), "timed out") {
+		t.Fatalf("expected timeout error, got %v", err)
+	}
+}
