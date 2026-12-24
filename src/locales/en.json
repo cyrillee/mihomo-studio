@@ -50,7 +50,31 @@
       "loadConfirmMessage": "Your local browser draft differs from the published NAS config (rev #{{rev}}). Loading it will overwrite unsaved edits in the visual editor. Continue?",
       "loadConfirmButton": "Load & Replace",
       "loadSuccess": "Loaded published config (rev #{{rev}}) from NAS into the visual editor",
-      "loadParseFailed": "Failed to parse published YAML: {{message}}"
+      "loadParseFailed": "Failed to parse published YAML: {{message}}",
+      "configNameLabel": "Configuration Name (Optional, metadata only)",
+      "configNameShort": "Config Name",
+      "configNameHint": "Shown on the Home page history list and editor title only — never added to YAML and never changes your subscription token or URL."
+    },
+    "title": {
+      "editLabel": "Edit configuration name",
+      "editTooltip": "Click to rename this configuration (stored as draft/publish metadata only, never in YAML)",
+      "placeholder": "Enter a configuration name (e.g. Home Primary)"
+    },
+    "history": {
+      "title": "Published Configurations",
+      "subtitle": "Latest successful published revisions (newest first). Opening any revision loads a new editor draft without auto-publishing or rotating your subscription token.",
+      "retentionBadge": "Latest {{max}} revisions",
+      "refresh": "Refresh",
+      "loading": "Loading published revisions…",
+      "loadFailed": "Failed to load published revisions. Please retry.",
+      "emptyTitle": "No published configurations yet",
+      "emptyHint": "Open the client configuration editor and click Publish to validate and save your first snapshot here.",
+      "activeBadge": "Current Active",
+      "openEdit": "Open & Edit",
+      "loadedDraftNotice": "Loaded historical revision #{{rev}} into a local draft. Your live active subscription and token remain unchanged until you explicitly click Publish.",
+      "replaceDraftTitle": "Replace Unsaved Local Draft?",
+      "replaceDraftMessage": "This tab has unsaved local draft edits. Loading revision #{{rev}} will replace the local draft only (your active published subscription and token will not change). Continue?",
+      "replaceDraftConfirm": "Load Revision into Draft"
     }
   },
   "nav": {

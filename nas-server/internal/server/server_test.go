@@ -180,6 +180,8 @@ func TestAuthProtectsPagesAssetsAndAPI(t *testing.T) {
 		{http.MethodGet, "/api/v1/geosite"},
 		{http.MethodGet, "/api/v1/local-sub"},
 		{http.MethodGet, "/api/v1/local-sub/content"},
+		{http.MethodGet, "/api/v1/local-sub/history"},
+		{http.MethodGet, "/api/v1/local-sub/history/1"},
 		{http.MethodPost, "/api/v1/local-sub/publish"},
 		{http.MethodPost, "/api/v1/local-sub/rotate"},
 		{http.MethodPost, "/api/v1/local-sub/revoke"},
@@ -522,6 +524,168 @@ func TestSubscriptionPublishValidationPreservationIsolationAndLogs(t *testing.T)
 	}
 	if !strings.Contains(logs, "/sub/<redacted>") {
 		t.Fatalf("expected redacted /sub/<redacted> path in subscription access logs:\n%s", logs)
+	}
+}
+
+func TestHistoryEndpointsAuthIsolationValidationAndRetention(t *testing.T) {
+	runner := &fakeRunner{
+		version: "Mihomo Meta v1.19.35 linux amd64",
+		result:  mihomo.Result{Valid: true, ExitCode: 0, Diagnostics: []mihomo.Diagnostic{}},
+	}
+	rig := newTestRig(t, runner, "", "https://sub.example.test:8443")
+	cookie := loginCookie(t, rig.admin, "", "nas-secret-password-999")
+
+	// 1. Empty history before any publish
+	req := httptest.NewRequest(http.MethodGet, "http://nas.local:8080/api/v1/local-sub/history", nil)
+	req.AddCookie(cookie)
+	w := httptest.NewRecorder()
+	rig.admin.ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("empty history status=%d body=%s", w.Code, w.Body.String())
+	}
+	var emptyResp struct {
+		Items          []substore.HistorySummary `json:"items"`
+		ActiveRevision int                       `json:"activeRevision"`
+		MaxEntries     int                       `json:"maxEntries"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &emptyResp); err != nil {
+		t.Fatalf("decode empty history: %v", err)
+	}
+	if len(emptyResp.Items) != 0 || emptyResp.MaxEntries != substore.MaxHistoryEntries {
+		t.Fatalf("unexpected empty history: %+v", emptyResp)
+	}
+
+	// 2. Publish 2 named revisions (YAML never contains metadata name)
+	yaml1 := "mode: rule\n# SECRET_HIST_YAML_1\nproxies: []\n"
+	yaml2 := "mode: rule\n# SECRET_HIST_YAML_2\nproxies: []\n"
+	publishNamed := func(cfg, name string) (int, string) {
+		body, _ := json.Marshal(map[string]string{"config": cfg, "name": name})
+		pReq := httptest.NewRequest(http.MethodPost, "http://nas.local:8080/api/v1/local-sub/publish", bytes.NewReader(body))
+		pReq.AddCookie(cookie)
+		pReq.Header.Set("Content-Type", "application/json")
+		pReq.Header.Set("Origin", "http://nas.local:8080")
+		pw := httptest.NewRecorder()
+		rig.admin.ServeHTTP(pw, pReq)
+		return pw.Code, pw.Body.String()
+	}
+
+	code1, body1 := publishNamed(yaml1, "家庭主力配置")
+	if code1 != http.StatusOK {
+		t.Fatalf("publish 1 status=%d body=%s", code1, body1)
+	}
+	var p1 struct {
+		Subscription substore.Status `json:"subscription"`
+	}
+	_ = json.Unmarshal([]byte(body1), &p1)
+	tok := strings.TrimPrefix(p1.Subscription.Path, "/sub/")
+
+	code2, body2 := publishNamed(yaml2, "公司测试配置")
+	if code2 != http.StatusOK {
+		t.Fatalf("publish 2 status=%d body=%s", code2, body2)
+	}
+
+	// 3. Invalid publish (422) must NOT add a history entry or change active rev/token
+	runner.result = mihomo.Result{
+		Valid:       false,
+		ExitCode:    1,
+		Diagnostics: []mihomo.Diagnostic{{Line: 1, Severity: "error", Message: "bad yaml"}},
+	}
+	codeBad, _ := publishNamed("mode: broken\n", "Bad Attempt")
+	if codeBad != http.StatusUnprocessableEntity {
+		t.Fatalf("invalid publish status=%d, want 422", codeBad)
+	}
+	runner.result = mihomo.Result{Valid: true, ExitCode: 0, Diagnostics: []mihomo.Diagnostic{}}
+
+	// 4. List history: newest-first, rev 2 current, rev 1 historical, NO token/YAML/gen- path
+	req = httptest.NewRequest(http.MethodGet, "http://nas.local:8080/api/v1/local-sub/history", nil)
+	req.AddCookie(cookie)
+	w = httptest.NewRecorder()
+	rig.admin.ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("history list status=%d body=%s", w.Code, w.Body.String())
+	}
+	rawList := w.Body.String()
+	for _, forbidden := range []string{tok, "SECRET_HIST_YAML_1", "SECRET_HIST_YAML_2", "gen-1-", "gen-2-"} {
+		if strings.Contains(rawList, forbidden) {
+			t.Fatalf("history metadata list leaked %q: %s", forbidden, rawList)
+		}
+	}
+	var listResp struct {
+		Items          []substore.HistorySummary `json:"items"`
+		ActiveRevision int                       `json:"activeRevision"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &listResp); err != nil {
+		t.Fatalf("decode history list: %v", err)
+	}
+	if len(listResp.Items) != 2 || listResp.ActiveRevision != 2 {
+		t.Fatalf("unexpected list response: %+v", listResp)
+	}
+	if listResp.Items[0].Revision != 2 || !listResp.Items[0].Current || listResp.Items[0].Name != "公司测试配置" {
+		t.Fatalf("unexpected newest history item: %+v", listResp.Items[0])
+	}
+	if listResp.Items[1].Revision != 1 || listResp.Items[1].Current || listResp.Items[1].Name != "家庭主力配置" {
+		t.Fatalf("unexpected older history item: %+v", listResp.Items[1])
+	}
+
+	// 5. Read historical rev 1 -> exact YAML + name, active subscription & token UNCHANGED
+	req = httptest.NewRequest(http.MethodGet, "http://nas.local:8080/api/v1/local-sub/history/1", nil)
+	req.AddCookie(cookie)
+	w = httptest.NewRecorder()
+	rig.admin.ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("history/1 status=%d body=%s", w.Code, w.Body.String())
+	}
+	var rev1 substore.PublishedContent
+	if err := json.Unmarshal(w.Body.Bytes(), &rev1); err != nil {
+		t.Fatalf("decode history/1: %v", err)
+	}
+	if rev1.Config != yaml1 || rev1.Name != "家庭主力配置" || rev1.Revision != 1 || rev1.Current {
+		t.Fatalf("unexpected history/1 content: %+v", rev1)
+	}
+	if strings.Contains(w.Body.String(), tok) {
+		t.Fatalf("history/1 response must never include download token")
+	}
+
+	// Active download still serves rev 2 on the exact same token
+	dlW := httptest.NewRecorder()
+	rig.sub.ServeHTTP(dlW, httptest.NewRequest(http.MethodGet, "http://sub.local:8081/sub/"+tok, nil))
+	if dlW.Code != http.StatusOK || dlW.Body.String() != yaml2 {
+		t.Fatalf("active download changed after reading history: status=%d body=%q", dlW.Code, dlW.Body.String())
+	}
+
+	// 6. Malformed revision IDs rejected (400) and missing revision rejected (404)
+	for _, badRev := range []string{"0", "01", "-1", "abc", "1/extra", "state.json"} {
+		bReq := httptest.NewRequest(http.MethodGet, "http://nas.local:8080/api/v1/local-sub/history/"+badRev, nil)
+		bReq.AddCookie(cookie)
+		bw := httptest.NewRecorder()
+		rig.admin.ServeHTTP(bw, bReq)
+		if bw.Code != http.StatusBadRequest {
+			t.Fatalf("malformed revision %q status=%d, want 400", badRev, bw.Code)
+		}
+	}
+	mReq := httptest.NewRequest(http.MethodGet, "http://nas.local:8080/api/v1/local-sub/history/999", nil)
+	mReq.AddCookie(cookie)
+	mw := httptest.NewRecorder()
+	rig.admin.ServeHTTP(mw, mReq)
+	if mw.Code != http.StatusNotFound {
+		t.Fatalf("missing revision status=%d, want 404", mw.Code)
+	}
+
+	// 7. Subscription listener MUST reject all history endpoints with 404
+	for _, p := range []string{"/api/v1/local-sub/history", "/api/v1/local-sub/history/1", "/api/v1/local-sub/history/2"} {
+		sw := httptest.NewRecorder()
+		rig.sub.ServeHTTP(sw, httptest.NewRequest(http.MethodGet, "http://sub.local:8081"+p, nil))
+		if sw.Code != http.StatusNotFound {
+			t.Fatalf("subscription port %s status=%d, want 404", p, sw.Code)
+		}
+	}
+
+	// 8. Logs contain zero tokens, passwords, YAML secrets, or custom names
+	logs := rig.logBuf.String()
+	for _, secret := range []string{tok, "nas-secret-password-999", "SECRET_HIST_YAML_1", "SECRET_HIST_YAML_2", "家庭主力配置", "公司测试配置"} {
+		if strings.Contains(logs, secret) {
+			t.Fatalf("logs leaked %q:\n%s", secret, logs)
+		}
 	}
 }
 

@@ -30,6 +30,7 @@ import { formatDurationSeconds, formatMihomoVersion } from '../../api/mihomo';
 import { MihomoYAMLImporter } from '../../core/importers';
 import type { MihomoIR } from '../../core/ir';
 import { useIRStore } from '../../store/irStore';
+import { useCloudStore } from '../../store/cloudStore';
 import { ConfirmDialog } from './ConfirmDialog';
 
 interface LocalPublishModalProps {
@@ -61,6 +62,9 @@ export function LocalPublishModal({
 }: LocalPublishModalProps) {
   const { t } = useTranslation();
   const importIR = useIRStore((state) => state.importIR);
+  const currentName = useCloudStore((state) => state.currentName);
+  const setLocalName = useCloudStore((state) => state.setLocalName);
+  const markLocalSynced = useCloudStore((state) => state.markLocalSynced);
 
   const [status, setStatus] = useState<LocalSubStatus | null>(null);
   const [loadingStatus, setLoadingStatus] = useState(false);
@@ -68,6 +72,7 @@ export function LocalPublishModal({
   const [loadingPublished, setLoadingPublished] = useState(false);
   const [pendingLoad, setPendingLoad] = useState<{
     ir: MihomoIR;
+    name: string;
     revision: number;
     warnings?: string[];
   } | null>(null);
@@ -113,10 +118,11 @@ export function LocalPublishModal({
     setConfirmAction(null);
     setShowRawOutput(false);
 
-    const res = await publishLocalSub(currentConfig);
+    const res = await publishLocalSub(currentConfig, currentName);
     setOutcome(res);
     if (res.kind === 'published') {
       setStatus(res.subscription);
+      markLocalSynced(res.subscription.name ?? currentName);
       onStatusChange?.(res.subscription);
     }
     setPublishing(false);
@@ -142,6 +148,7 @@ export function LocalPublishModal({
       }
       const nextPayload = {
         ir: parsed.ir,
+        name: content.name ?? '',
         revision: content.revision,
         warnings: parsed.warnings,
       };
@@ -151,6 +158,7 @@ export function LocalPublishModal({
         setPendingLoad(nextPayload);
       } else {
         importIR(nextPayload.ir);
+        markLocalSynced(nextPayload.name);
         setLoadFeedback({ revision: nextPayload.revision, warnings: nextPayload.warnings });
       }
     } catch (err) {
@@ -163,6 +171,7 @@ export function LocalPublishModal({
   const handleConfirmLoad = () => {
     if (!pendingLoad) return;
     importIR(pendingLoad.ir);
+    markLocalSynced(pendingLoad.name);
     setLoadFeedback({ revision: pendingLoad.revision, warnings: pendingLoad.warnings });
     setPendingLoad(null);
   };
@@ -271,6 +280,34 @@ export function LocalPublishModal({
               <p className="text-xs leading-relaxed" style={{ color: 'var(--text-secondary)' }}>
                 {t('nas.publish.intro')}
               </p>
+
+              {/* Optional metadata-only snapshot name (never added to YAML) */}
+              <div className="space-y-1">
+                <label
+                  htmlFor="nas-publish-config-name"
+                  className="block text-xs font-medium"
+                  style={{ color: 'var(--text-primary)' }}
+                >
+                  {t('nas.publish.configNameLabel')}
+                </label>
+                <input
+                  id="nas-publish-config-name"
+                  type="text"
+                  maxLength={80}
+                  value={currentName}
+                  onChange={(e) => setLocalName(e.target.value)}
+                  placeholder={t('nas.title.placeholder')}
+                  className="w-full px-3 py-1.5 rounded-md border text-xs"
+                  style={{
+                    backgroundColor: 'var(--bg-secondary)',
+                    borderColor: 'var(--border-color)',
+                    color: 'var(--text-primary)',
+                  }}
+                />
+                <p className="text-[11px]" style={{ color: 'var(--text-secondary)' }}>
+                  {t('nas.publish.configNameHint')}
+                </p>
+              </div>
 
               {/* Primary explicit publish action */}
               <div className="space-y-1.5">
@@ -497,6 +534,14 @@ export function LocalPublishModal({
                       className="grid grid-cols-2 gap-2 text-xs"
                       style={{ color: 'var(--text-secondary)' }}
                     >
+                      {status.name && (
+                        <div className="col-span-2">
+                          <span>{t('nas.publish.configNameShort')}: </span>
+                          <span className="font-medium" style={{ color: 'var(--text-primary)' }}>
+                            {status.name}
+                          </span>
+                        </div>
+                      )}
                       <div>
                         <span>{t('nas.publish.revision')}: </span>
                         <span className="font-mono" style={{ color: 'var(--text-primary)' }}>

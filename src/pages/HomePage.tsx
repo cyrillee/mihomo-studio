@@ -15,6 +15,7 @@ import { ConfigCard } from '../components/home/ConfigCard';
 import { NewConfigCard } from '../components/home/NewConfigCard';
 import { NewServerConfigCard } from '../components/home/NewServerConfigCard';
 import { ServerConfigSection } from '../components/home/ServerConfigSection';
+import { LocalPublishedHistorySection } from '../components/home/LocalPublishedHistorySection';
 import { SignInPanel } from '../components/home/SignInPanel';
 import { useAuthStore } from '../store/authStore';
 import { useCloudStore } from '../store/cloudStore';
@@ -178,6 +179,7 @@ export function HomePage() {
           >
             <NewConfigCard />
             <NewServerConfigCard />
+            <LocalPublishedHistorySection />
             <motion.section
               variants={anim.fadeUp}
               className="md:col-span-2 p-5 rounded-xl border space-y-2"
