@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { createEmptyIR, type ProxyNode } from '../../../../core/ir';
-import { parseYaml } from '../../../../core/yaml/parser';
-import { serializeYaml } from '../../../../core/yaml/serializer';
+import { MihomoYAMLImporter } from '../../../../core/importers/mihomo';
+import { MihomoExporter } from '../../../../core/exporters/mihomo';
 import { evaluateShowIf } from '../../../../hooks/useConditionalField';
 import en from '../../../../locales/en.json';
 import zh from '../../../../locales/zh.json';
@@ -81,20 +81,23 @@ proxy-groups:
       - "Plain-SS"
 `;
 
-  it('allows no-op save of a valid imported plain Shadowsocks node and preserves untouched YAML fields', () => {
-    const parsed = parseYaml(plainSSYaml);
-    expect(parsed.ir.proxies).toHaveLength(1);
-    const node = parsed.ir.proxies[0];
+  const importer = new MihomoYAMLImporter();
+  const exporter = new MihomoExporter();
+
+  it('allows no-op save of a valid imported plain Shadowsocks node and preserves untouched YAML fields', async () => {
+    const parsed = await importer.import(plainSSYaml);
+    expect(parsed.ir?.proxies).toHaveLength(1);
+    const node = parsed.ir!.proxies[0];
     const schema = getProtocolSchema('ss');
 
     expect(validateProxyDraft(schema, node, tZh)).toBeNull();
     expect(validateProxyDraft(schema, node, tEn)).toBeNull();
 
-    useIRStore.setState({ ir: parsed.ir });
+    useIRStore.setState({ ir: parsed.ir! });
     const result = useIRStore.getState().saveProxy(node.id, structuredClone(node));
     expect(result.ok).toBe(true);
 
-    const out = serializeYaml(useIRStore.getState().ir);
+    const out = exporter.export(useIRStore.getState().ir);
     expect(out).toContain('name: Plain-SS');
     expect(out).toContain('cipher: aes-256-gcm');
     expect(out).toContain('password: secret-password-123');
@@ -104,9 +107,9 @@ proxy-groups:
     expect(out).not.toContain('plugin-opts:');
   });
 
-  it('allows adding a region flag prefix to a valid plain SS node and updates group references atomically', () => {
-    const parsed = parseYaml(plainSSYaml);
-    const node = parsed.ir.proxies[0];
+  it('allows adding a region flag prefix to a valid plain SS node and updates group references atomically', async () => {
+    const parsed = await importer.import(plainSSYaml);
+    const node = parsed.ir!.proxies[0];
     const draft = structuredClone(node);
     draft.name = applyRegionFlag(draft.name, 'HK');
     expect(draft.name).toBe('🇭🇰 Plain-SS');
@@ -114,7 +117,7 @@ proxy-groups:
     const schema = getProtocolSchema('ss');
     expect(validateProxyDraft(schema, draft, tZh)).toBeNull();
 
-    useIRStore.setState({ ir: parsed.ir });
+    useIRStore.setState({ ir: parsed.ir! });
     const result = useIRStore.getState().saveProxy(node.id, draft);
     expect(result.ok).toBe(true);
 
