@@ -125,7 +125,7 @@ proxy-groups:
     expect(updated.proxies[0].name).toBe('🇭🇰 Plain-SS');
     expect(updated.proxies[0].config.password).toBe('secret-password-123');
     expect(updated.proxies[0].config['x-custom-field']).toBe('preserve-me');
-    expect(updated.proxyGroups[0].proxies).toEqual(['🇭🇰 Plain-SS']);
+    expect(updated.proxyGroups[0].config.proxies).toEqual(['🇭🇰 Plain-SS']);
   });
 
   it('ignores inactive SS plugin required and range fields when no plugin is selected', () => {
@@ -250,7 +250,7 @@ proxy-groups:
       config: {
         cipher: 'aes-128-gcm',
         password: 'pw',
-        smux: { enabled: false, 'brutal-opts': { enable: true, up: -5 } },
+        smux: { enabled: false, 'brutal-opts': { enabled: true, up: -5 } },
       },
     };
     expect(validateProxyDraft(schema, smuxOff, tEn)).toBeNull();
@@ -261,7 +261,7 @@ proxy-groups:
       config: {
         cipher: 'aes-128-gcm',
         password: 'pw',
-        smux: { enabled: true, 'brutal-opts': { enable: true, up: -5 } },
+        smux: { enabled: true, 'brutal-opts': { enabled: true, up: -5 } },
       },
     };
     expect(validateProxyDraft(schema, smuxOn, tEn)).toBe(
@@ -338,7 +338,7 @@ proxy-groups:
 
     const anytlsStls: ProxyNode = {
       ...anytlsPlain,
-      config: { password: 'pw', 'obfs-layer': 'shadow-tls', 'shadow-tls-opts': {} },
+      config: { password: 'pw', anytlsSecurityLayer: 'shadow-tls', 'shadow-tls-opts': {} },
     };
     expect(validateProxyDraft(anytlsSchema, anytlsStls, tEn)).toContain(
       tEn('proxy.shadowTls.password.label')
