@@ -13,8 +13,22 @@ import { validateIR } from '../core/ir';
 import { metaKeyFor, newDocumentSlot } from './draftKeys';
 import { useIRStore } from './irStore';
 import { useAuthStore } from './authStore';
+import { IS_LOCAL_MODE } from '../config/mode';
 import { errorTextFor } from './errorText';
 import type { ErrorText } from './errorText';
+
+const MAX_LOCAL_NAME_CHARS = 80;
+
+export function sanitizeLocalConfigName(raw: string): string {
+  const cleaned = raw
+    .replace(/[\u0000-\u001F\u007F]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  const chars = Array.from(cleaned);
+  return chars.length > MAX_LOCAL_NAME_CHARS
+    ? chars.slice(0, MAX_LOCAL_NAME_CHARS).join('').trim()
+    : cleaned;
+}
 
 export type ListStatus = 'idle' | 'loading' | 'ready' | 'error';
 
@@ -55,6 +69,11 @@ interface CloudStore {
   // Renames the open config and rewrites its description. Local: the change
   // reaches the server with the next save.
   setDetails: (name: string, description: string) => void;
+  // NAS local-mode metadata-only document name (persisted with the draft slot,
+  // never written into YAML).
+  setLocalName: (name: string) => void;
+  // Marks the current NAS local draft as synced with a published snapshot.
+  markLocalSynced: (name?: string) => void;
   remove: (id: number) => Promise<boolean>;
   // Empties everything that describes the open document — the link to a saved
   // config, the name, the description, the save state. What a tab does when it
@@ -232,6 +251,22 @@ export const useCloudStore = create<CloudStore>()(
         set({ currentName: nextName, currentDescription: nextDescription, dirty: true });
       },
 
+      setLocalName: (name) => {
+        const nextName = sanitizeLocalConfigName(name);
+        if (nextName === get().currentName) return;
+        set({ currentName: nextName, dirty: true, touchedAt: Date.now() });
+      },
+
+      markLocalSynced: (name) => {
+        const nextName = name !== undefined ? sanitizeLocalConfigName(name) : get().currentName;
+        set({
+          currentName: nextName,
+          dirty: false,
+          syncedAt: Date.now(),
+          touchedAt: Date.now(),
+        });
+      },
+
       remove: async (id) => {
         try {
           await deleteConfig(id);
@@ -352,7 +387,9 @@ function buildInput(name: string, description: string): ConfigInput | null {
 // forget to do it.
 useIRStore.subscribe(() => {
   const { currentId, dirty } = useCloudStore.getState();
-  if (currentId !== null && !dirty) useCloudStore.setState({ dirty: true });
+  if ((currentId !== null || IS_LOCAL_MODE) && !dirty) {
+    useCloudStore.setState({ dirty: true, touchedAt: Date.now() });
+  }
 });
 
 // Signing out clears everything that belonged to the session. The list is

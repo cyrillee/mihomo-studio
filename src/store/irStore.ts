@@ -1,6 +1,7 @@
 import { create } from 'zustand';
 import { persist } from 'zustand/middleware';
 import type {
+  AmbiguousReferenceWarning,
   MihomoIR,
   GeneralConfig,
   ProxyNode,
@@ -12,6 +13,7 @@ import type {
 import {
   createDefaultIR,
   deleteNestedValue,
+  findAmbiguousOutboundReferences,
   isClearedValue,
   setNestedValue,
   withMatchLast,
@@ -31,8 +33,12 @@ import { irKeyFor, newDocumentSlot } from './draftKeys';
 // rest — which is worth telling apart because there is nothing in the config to
 // go and look at.
 export type RenameResult =
-  | { ok: true }
+  | { ok: true; warnings?: AmbiguousReferenceWarning[] }
   | { ok: false; reason: 'empty' | 'duplicate' | 'reserved' };
+
+export type SaveProxyResult =
+  | { ok: true; renamed: boolean; warnings: AmbiguousReferenceWarning[] }
+  | { ok: false; reason: 'empty' | 'duplicate' | 'reserved' | 'not_found' };
 
 interface IRStore {
   ir: MihomoIR;
@@ -52,6 +58,8 @@ interface IRStore {
   // Proxy actions
   addProxy: (proxy: ProxyNode) => void;
   addProxies: (proxies: ProxyNode[]) => void;
+  createProxy: (proxy: ProxyNode) => SaveProxyResult;
+  saveProxy: (id: string, nextProxy: ProxyNode) => SaveProxyResult;
   updateProxy: (id: string, updates: Partial<ProxyNode>) => void;
   updateProxyField: (id: string, fieldKey: string, value: any) => void;
   removeProxy: (id: string) => void;
@@ -232,7 +240,86 @@ export const useIRStore = create<IRStore>()(
         }));
       },
 
-      // Rename a proxy, carrying every reference to it along.
+      // Atomically validate and add a brand-new proxy node.
+      createProxy: (proxy) => {
+        const nextName = proxy.name.trim();
+        const ir = get().ir;
+        if (nextName === '') return { ok: false, reason: 'empty' };
+        if (isReservedName(nextName)) return { ok: false, reason: 'reserved' };
+        if (nameResolvesIn(ir.proxies, ir.proxyGroups, nextName)) {
+          return { ok: false, reason: 'duplicate' };
+        }
+        const saved = structuredClone(proxy);
+        saved.name = nextName;
+        set((state) => ({
+          ir: {
+            ...state.ir,
+            proxies: [...state.ir.proxies, saved],
+          },
+        }));
+        return { ok: true, renamed: false, warnings: [] };
+      },
+
+      // Atomically save all edits to an existing proxy node (fields + optional
+      // rename + exact modeled reference updates) in a single state transition.
+      // Rejects blank, reserved, or colliding names BEFORE any state mutation.
+      saveProxy: (id, nextProxy) => {
+        const ir = get().ir;
+        const existing = ir.proxies.find((p) => p.id === id);
+        if (!existing) return { ok: false, reason: 'not_found' };
+
+        const untouchedName = nextProxy.name === existing.name;
+        const nextName = untouchedName ? existing.name : nextProxy.name.trim();
+        if (nextName.trim() === '') return { ok: false, reason: 'empty' };
+
+        const others = ir.proxies.filter((p) => p.id !== id);
+        const renamed = nextName !== existing.name;
+
+        if (renamed) {
+          if (isReservedName(nextName)) return { ok: false, reason: 'reserved' };
+          if (nameResolvesIn(others, ir.proxyGroups, nextName)) {
+            return { ok: false, reason: 'duplicate' };
+          }
+        }
+
+        const cloned = structuredClone(nextProxy);
+        cloned.id = existing.id;
+        cloned.name = nextName;
+
+        if (!renamed) {
+          set((state) => ({
+            ir: {
+              ...state.ir,
+              proxies: state.ir.proxies.map((p) => (p.id === id ? cloned : p)),
+            },
+          }));
+          return { ok: true, renamed: false, warnings: [] };
+        }
+
+        const shared = nameResolvesIn(others, ir.proxyGroups, existing.name);
+        const warnings = findAmbiguousOutboundReferences(ir, existing.name, nextName);
+        if (shared) {
+          warnings.unshift({ kind: 'shared-old-name', location: existing.name });
+        }
+
+        const withUpdatedNode: MihomoIR = {
+          ...ir,
+          proxies: ir.proxies.map((p) => (p.id === id ? cloned : p)),
+        };
+        const cascaded = shared
+          ? withUpdatedNode
+          : {
+              ...withUpdatedNode,
+              ...renameOutbound(withUpdatedNode, existing.name, nextName, {
+                excludeProxyId: id,
+              }),
+            };
+
+        set(() => ({ ir: cascaded }));
+        return { ok: true, renamed: true, warnings };
+      },
+
+      // Rename a proxy, carrying every exact modeled reference to it along.
       //
       // Proxies and groups share one namespace — a rule policy or a group
       // member names either — so the collision test spans both.
@@ -241,9 +328,10 @@ export const useIRStore = create<IRStore>()(
         const ir = get().ir;
         const proxy = ir.proxies.find((p) => p.id === id);
         if (!proxy || next === '') return { ok: false, reason: 'empty' };
-        if (next === proxy.name) return { ok: true };
+        if (next === proxy.name) return { ok: true, warnings: [] };
         if (isReservedName(next)) return { ok: false, reason: 'reserved' };
-        if (nameResolvesIn(ir.proxies, ir.proxyGroups, next)) {
+        const others = ir.proxies.filter((p) => p.id !== id);
+        if (nameResolvesIn(others, ir.proxyGroups, next)) {
           return { ok: false, reason: 'duplicate' };
         }
 
@@ -251,9 +339,14 @@ export const useIRStore = create<IRStore>()(
         // attributed to one entry or the other — and renaming one of a pair of
         // duplicates is exactly how that gets fixed. The references stay with
         // whatever kept the name.
-        const others = ir.proxies.filter((p) => p.id !== id);
         const shared = nameResolvesIn(others, ir.proxyGroups, proxy.name);
-        const cascaded = shared ? ir : { ...ir, ...renameOutbound(ir, proxy.name, next) };
+        const warnings = findAmbiguousOutboundReferences(ir, proxy.name, next);
+        if (shared) {
+          warnings.unshift({ kind: 'shared-old-name', location: proxy.name });
+        }
+        const cascaded = shared
+          ? ir
+          : { ...ir, ...renameOutbound(ir, proxy.name, next, { excludeProxyId: id }) };
 
         set(() => ({
           ir: {
@@ -261,7 +354,7 @@ export const useIRStore = create<IRStore>()(
             proxies: cascaded.proxies.map((p) => (p.id === id ? { ...p, name: next } : p)),
           },
         }));
-        return { ok: true };
+        return { ok: true, warnings };
       },
 
       renameProxyGroup: (id, name) => {
@@ -269,14 +362,18 @@ export const useIRStore = create<IRStore>()(
         const ir = get().ir;
         const group = ir.proxyGroups.find((g) => g.id === id);
         if (!group || next === '') return { ok: false, reason: 'empty' };
-        if (next === group.name) return { ok: true };
+        if (next === group.name) return { ok: true, warnings: [] };
         if (isReservedName(next)) return { ok: false, reason: 'reserved' };
-        if (nameResolvesIn(ir.proxies, ir.proxyGroups, next)) {
+        const others = ir.proxyGroups.filter((g) => g.id !== id);
+        if (nameResolvesIn(ir.proxies, others, next)) {
           return { ok: false, reason: 'duplicate' };
         }
 
-        const others = ir.proxyGroups.filter((g) => g.id !== id);
         const shared = nameResolvesIn(ir.proxies, others, group.name);
+        const warnings = findAmbiguousOutboundReferences(ir, group.name, next);
+        if (shared) {
+          warnings.unshift({ kind: 'shared-old-name', location: group.name });
+        }
         const cascaded = shared ? ir : { ...ir, ...renameOutbound(ir, group.name, next) };
 
         set(() => ({
@@ -291,7 +388,7 @@ export const useIRStore = create<IRStore>()(
             ),
           },
         }));
-        return { ok: true };
+        return { ok: true, warnings };
       },
 
       // Remove a proxy, and with it every group's claim to have it as a member.

@@ -1,6 +1,6 @@
-import { useState } from 'react';
+import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
-import { ArrowLeft, Pencil } from 'lucide-react';
+import { ArrowLeft, Check, Pencil, X } from 'lucide-react';
 import { Link } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
 import { FormPane } from './FormPane';
@@ -12,20 +12,54 @@ import { ConfigDetailsDialog } from '../cloud/ConfigDetailsDialog';
 import { useCloudStore } from '../../store/cloudStore';
 import { IS_LOCAL_MODE } from '../../config/mode';
 
-export function AppLayout() {
+interface AppLayoutProps {
+  banner?: ReactNode;
+}
+
+export function AppLayout({ banner }: AppLayoutProps = {}) {
   const { t } = useTranslation();
   const currentId = useCloudStore((state) => state.currentId);
   const currentName = useCloudStore((state) => state.currentName);
   const dirty = useCloudStore((state) => state.dirty);
+  const setLocalName = useCloudStore((state) => state.setLocalName);
 
   const [detailsOpen, setDetailsOpen] = useState(false);
+  const [editingTitle, setEditingTitle] = useState(false);
+  const [titleDraft, setTitleDraft] = useState('');
+  const titleInputRef = useRef<HTMLInputElement>(null);
+
+  useEffect(() => {
+    if (editingTitle) {
+      titleInputRef.current?.focus();
+      titleInputRef.current?.select();
+    }
+  }, [editingTitle]);
 
   // The header names the document rather than the app, because a tab per config
   // is the point of this layout: the title bar and the browser tab are how you
-  // tell three open editors apart.
-  const name = !IS_LOCAL_MODE && currentId !== null && currentName
-    ? currentName
-    : t('editor.newConfigName');
+  // tell open editors apart. In NAS local mode, `currentName` is an editable
+  // metadata-only label persisted with the draft and snapshot (never in YAML).
+  const displayName = IS_LOCAL_MODE
+    ? currentName.trim() || t('editor.newConfigName')
+    : currentId !== null && currentName
+      ? currentName
+      : t('editor.newConfigName');
+
+  const startEditingTitle = () => {
+    if (!IS_LOCAL_MODE) return;
+    setTitleDraft(currentName);
+    setEditingTitle(true);
+  };
+
+  const commitTitle = () => {
+    setLocalName(titleDraft);
+    setEditingTitle(false);
+  };
+
+  const cancelTitle = () => {
+    setEditingTitle(false);
+  };
+
   // Keyed on what the state *is* rather than on the sentence, so switching
   // language does not read as the document having changed.
   const stateKey = IS_LOCAL_MODE ? 'local' : currentId === null ? 'new' : dirty ? 'dirty' : 'saved';
@@ -75,51 +109,125 @@ export function AppLayout() {
           />
 
           <div className="min-w-0">
-            <h1
-              className="flex items-center gap-2 text-xl font-bold"
-              style={{ color: 'var(--text-primary)' }}
-              title={name}
-            >
-              <span className="truncate">{name}</span>
-              {/* Appears the moment the document diverges from what is saved.
-                  It pops in once and then holds still — a dot that pulsed
-                  forever would be the only moving thing on a screen people
-                  read for minutes at a time. */}
-              <AnimatePresence>
-                {dirty && (
-                  <motion.span
-                    className="w-2 h-2 rounded-full shrink-0"
-                    style={{ backgroundColor: '#d97706' }}
-                    title={t('cloud.unsaved')}
-                    aria-label={t('cloud.unsaved')}
-                    initial={{ scale: 0, opacity: 0 }}
-                    animate={{ scale: 1, opacity: 1 }}
-                    exit={{ scale: 0, opacity: 0 }}
-                    transition={{ type: 'spring', stiffness: 600, damping: 22 }}
-                  />
-                )}
-              </AnimatePresence>
-
-              {/* Only for a config that exists in the account. A document that
-                  has never been saved is named by the dialog that saves it, and
-                  a second way to name it beforehand would be a field whose value
-                  that dialog then asks for again. */}
-              {!IS_LOCAL_MODE && currentId !== null && (
-                <motion.button
-                  type="button"
-                  onClick={() => setDetailsOpen(true)}
-                  className="shrink-0 p-1 rounded"
-                  style={{ color: 'var(--text-secondary)' }}
-                  title={t('cloud.details.action')}
-                  aria-label={t('cloud.details.action')}
-                  whileHover={{ scale: 1.15, opacity: 0.75 }}
-                  whileTap={{ scale: 0.9 }}
-                  transition={{ duration: anim.DURATION.fast, ease: anim.EASE_OUT }}
+            {IS_LOCAL_MODE && editingTitle ? (
+              <form
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  commitTitle();
+                }}
+                className="flex items-center gap-1.5"
+              >
+                <input
+                  ref={titleInputRef}
+                  type="text"
+                  maxLength={80}
+                  value={titleDraft}
+                  onChange={(e) => setTitleDraft(e.target.value)}
+                  onBlur={commitTitle}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Escape') {
+                      e.preventDefault();
+                      cancelTitle();
+                    }
+                  }}
+                  placeholder={t('nas.title.placeholder')}
+                  aria-label={t('nas.title.editLabel')}
+                  className="px-2 py-0.5 rounded border text-base font-semibold min-w-[12rem] max-w-[24rem]"
+                  style={{
+                    backgroundColor: 'var(--bg-secondary)',
+                    borderColor: 'var(--accent)',
+                    color: 'var(--text-primary)',
+                  }}
+                />
+                <button
+                  type="submit"
+                  onMouseDown={(e) => e.preventDefault()}
+                  className="p-1 rounded"
+                  style={{ color: 'var(--accent)' }}
+                  aria-label={t('common.save')}
+                  title={t('common.save')}
                 >
-                  <Pencil size={15} />
-                </motion.button>
-              )}
-            </h1>
+                  <Check size={16} />
+                </button>
+                <button
+                  type="button"
+                  onMouseDown={(e) => e.preventDefault()}
+                  onClick={cancelTitle}
+                  className="p-1 rounded"
+                  style={{ color: 'var(--text-secondary)' }}
+                  aria-label={t('common.cancel')}
+                  title={t('common.cancel')}
+                >
+                  <X size={16} />
+                </button>
+              </form>
+            ) : (
+              <h1
+                className="flex items-center gap-2 text-xl font-bold"
+                style={{ color: 'var(--text-primary)' }}
+                title={displayName}
+              >
+                {IS_LOCAL_MODE ? (
+                  <button
+                    type="button"
+                    onClick={startEditingTitle}
+                    className="truncate text-left hover:underline decoration-dotted underline-offset-4"
+                    title={t('nas.title.editTooltip')}
+                  >
+                    {displayName}
+                  </button>
+                ) : (
+                  <span className="truncate">{displayName}</span>
+                )}
+                {/* Appears the moment the document diverges from what is saved. */}
+                <AnimatePresence>
+                  {dirty && (
+                    <motion.span
+                      className="w-2 h-2 rounded-full shrink-0"
+                      style={{ backgroundColor: '#d97706' }}
+                      title={t('cloud.unsaved')}
+                      aria-label={t('cloud.unsaved')}
+                      initial={{ scale: 0, opacity: 0 }}
+                      animate={{ scale: 1, opacity: 1 }}
+                      exit={{ scale: 0, opacity: 0 }}
+                      transition={{ type: 'spring', stiffness: 600, damping: 22 }}
+                    />
+                  )}
+                </AnimatePresence>
+
+                {IS_LOCAL_MODE ? (
+                  <motion.button
+                    type="button"
+                    onClick={startEditingTitle}
+                    className="shrink-0 p-1 rounded"
+                    style={{ color: 'var(--text-secondary)' }}
+                    title={t('nas.title.editTooltip')}
+                    aria-label={t('nas.title.editLabel')}
+                    whileHover={{ scale: 1.15, opacity: 0.75 }}
+                    whileTap={{ scale: 0.9 }}
+                    transition={{ duration: anim.DURATION.fast, ease: anim.EASE_OUT }}
+                  >
+                    <Pencil size={15} />
+                  </motion.button>
+                ) : (
+                  currentId !== null && (
+                    <motion.button
+                      type="button"
+                      onClick={() => setDetailsOpen(true)}
+                      className="shrink-0 p-1 rounded"
+                      style={{ color: 'var(--text-secondary)' }}
+                      title={t('cloud.details.action')}
+                      aria-label={t('cloud.details.action')}
+                      whileHover={{ scale: 1.15, opacity: 0.75 }}
+                      whileTap={{ scale: 0.9 }}
+                      transition={{ duration: anim.DURATION.fast, ease: anim.EASE_OUT }}
+                    >
+                      <Pencil size={15} />
+                    </motion.button>
+                  )
+                )}
+              </h1>
+            )}
             <div className="relative h-5 mt-0.5">
               <AnimatePresence mode="wait" initial={false}>
                 <motion.p
@@ -137,11 +245,6 @@ export function AppLayout() {
             </div>
           </div>
 
-          {/* Save sits at this end because it acts on the document the title
-              names — near the name and the dirty dot that says it needs doing,
-              rather than across the header among the controls that only change
-              how the app looks. It renders nothing while signed out, so the
-              title keeps the left edge to itself. */}
           {!IS_LOCAL_MODE && <SaveButton />}
         </div>
 
@@ -149,6 +252,8 @@ export function AppLayout() {
           <HeaderTools />
         </div>
       </header>
+
+      {banner}
 
       {/* Main Content - Dual Pane, stacking below lg */}
       <div className="flex-1 flex flex-col lg:flex-row overflow-hidden min-h-0">

@@ -50,7 +50,31 @@
       "loadConfirmMessage": "Your local browser draft differs from the published NAS config (rev #{{rev}}). Loading it will overwrite unsaved edits in the visual editor. Continue?",
       "loadConfirmButton": "Load & Replace",
       "loadSuccess": "Loaded published config (rev #{{rev}}) from NAS into the visual editor",
-      "loadParseFailed": "Failed to parse published YAML: {{message}}"
+      "loadParseFailed": "Failed to parse published YAML: {{message}}",
+      "configNameLabel": "Configuration Name (Optional, metadata only)",
+      "configNameShort": "Config Name",
+      "configNameHint": "Shown on the Home page history list and editor title only — never added to YAML and never changes your subscription token or URL."
+    },
+    "title": {
+      "editLabel": "Edit configuration name",
+      "editTooltip": "Click to rename this configuration (stored as draft/publish metadata only, never in YAML)",
+      "placeholder": "Enter a configuration name (e.g. Home Primary)"
+    },
+    "history": {
+      "title": "Published Configurations",
+      "subtitle": "Latest successful published revisions (newest first). Opening any revision loads a new editor draft without auto-publishing or rotating your subscription token.",
+      "retentionBadge": "Latest {{max}} revisions",
+      "refresh": "Refresh",
+      "loading": "Loading published revisions…",
+      "loadFailed": "Failed to load published revisions. Please retry.",
+      "emptyTitle": "No published configurations yet",
+      "emptyHint": "Open the client configuration editor and click Publish to validate and save your first snapshot here.",
+      "activeBadge": "Current Active",
+      "openEdit": "Open & Edit",
+      "loadedDraftNotice": "Loaded historical revision #{{rev}} into a local draft. Your live active subscription and token remain unchanged until you explicitly click Publish.",
+      "replaceDraftTitle": "Replace Unsaved Local Draft?",
+      "replaceDraftMessage": "This tab has unsaved local draft edits. Loading revision #{{rev}} will replace the local draft only (your active published subscription and token will not change). Continue?",
+      "replaceDraftConfirm": "Load Revision into Draft"
     }
   },
   "nav": {
@@ -1005,6 +1029,32 @@
       "nameRequired": "A proxy needs a name",
       "duplicateName": "Something else in this config is already named \"{{name}}\". Pick another name.",
       "reservedName": "\"{{name}}\" is one of mihomo's own outbounds. Pick another name."
+    },
+    "regionFlag": {
+      "label": "Country / Region Flag Prefix (Optional)",
+      "description": "Applies a standard Unicode regional-indicator flag prefix to the node name only when selected (adds no extra YAML fields). Always displays the ISO code for clarity on Windows.",
+      "none": "No flag (keep name as-is)",
+      "noneOption": "No flag / Clear prefix",
+      "clear": "Clear flag",
+      "preview": "Name preview",
+      "emptyPreview": "(empty)",
+      "isoBadgeTitle": "ISO 3166-1 alpha-2 region code (remains readable on Windows when flag glyphs are unsupported)",
+      "searchPlaceholder": "Search region or ISO code (e.g. HK, Japan, US)…",
+      "clearSearch": "Clear search",
+      "noResults": "No matching country or region"
+    },
+    "renameWarning": {
+      "title": "Rename notice: the following regex or unmodeled references are not auto-rewritten; review after saving:",
+      "savedNotice": "Node renamed and all exact references updated; the following regex or unmodeled references were left untouched:",
+      "kind": {
+        "group-filter": "Proxy group regex filter: {{location}}",
+        "provider-filter": "Proxy provider regex filter: {{location}}",
+        "dns-proxy-fragment": "DNS upstream #proxy fragment: {{location}}",
+        "inline-rule-provider": "Inline rule provider payload: {{location}}",
+        "extension": "Unmodeled top-level extension: {{location}}",
+        "sub-rule-policy": "SUB-RULE target: {{location}}",
+        "shared-old-name": "Old name \"{{location}}\" is still shared by another outbound, so existing references stay with it"
+      }
     },
     "dial": {
       "interfaceName": {

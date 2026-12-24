@@ -72,8 +72,10 @@ page_code="$(curl -s -o /dev/null -w '%{http_code}' "${BASE}/")"
 api_code="$(curl -s -o /dev/null -w '%{http_code}' "${BASE}/api/v1/mihomo/version")"
 sub_api_code="$(curl -s -o /dev/null -w '%{http_code}' "${BASE}/api/v1/local-sub")"
 sub_content_code="$(curl -s -o /dev/null -w '%{http_code}' "${BASE}/api/v1/local-sub/content")"
-if [ "$page_code" != "302" ] || [ "$api_code" != "401" ] || [ "$sub_api_code" != "401" ] || [ "$sub_content_code" != "401" ]; then
-  echo "ERROR: expected unauth page=302 api=401 sub_api=401 sub_content=401, got ${page_code}/${api_code}/${sub_api_code}/${sub_content_code}" >&2
+sub_hist_code="$(curl -s -o /dev/null -w '%{http_code}' "${BASE}/api/v1/local-sub/history")"
+sub_hist_item_code="$(curl -s -o /dev/null -w '%{http_code}' "${BASE}/api/v1/local-sub/history/1")"
+if [ "$page_code" != "302" ] || [ "$api_code" != "401" ] || [ "$sub_api_code" != "401" ] || [ "$sub_content_code" != "401" ] || [ "$sub_hist_code" != "401" ] || [ "$sub_hist_item_code" != "401" ]; then
+  echo "ERROR: expected unauth page=302 apis=401, got ${page_code}/${api_code}/${sub_api_code}/${sub_content_code}/${sub_hist_code}/${sub_hist_item_code}" >&2
   exit 1
 fi
 echo "    OK: unauthenticated admin routes blocked"
@@ -145,7 +147,7 @@ proxies:
     cipher: aes-128-gcm
     password: DUMMY_ENTRY_PASSWORD_SECRET
     udp: true
-  - name: Exit-Node
+  - name: "🇭🇰 Exit-Node"
     type: trojan
     server: exit.example.test
     port: 443
@@ -188,7 +190,7 @@ proxy-groups:
     type: select
     proxies:
       - Auto-HK
-      - Exit-Node
+      - "🇭🇰 Exit-Node"
       - DIRECT
     use:
       - provider_alpha
@@ -210,7 +212,7 @@ rules:
 YAML
 )"
 
-VALID_PAYLOAD="$(python3 -c 'import json,sys; print(json.dumps({"config": sys.stdin.read()}))' <<< "$VALID_YAML_V1")"
+VALID_PAYLOAD="$(python3 -c 'import json,sys; print(json.dumps({"config": sys.stdin.read(), "name": "Smoke Profile V1"}))' <<< "$VALID_YAML_V1")"
 
 echo "==> [6/12] Verifying valid multi-provider YAML (MMDB + ASN + geodata-mode) passes real mihomo -t"
 valid_resp="$(curl -fsS -b "$COOKIE_JAR" -X POST \
@@ -329,10 +331,10 @@ assert sys.argv[2].rstrip("\n") == sys.argv[1].rstrip("\n"), "Previous published
 print("    OK: previous published YAML preserved untouched")
 PY
 
-echo "==> [9/12] Verifying re-publish stability & persistence across container restart"
+echo "==> [9/12] Verifying re-publish stability, history retention, & persistence across container restart"
 VALID_YAML_V2="${VALID_YAML_V1}
 # updated-revision-marker"
-VALID_PAYLOAD_V2="$(python3 -c 'import json,sys; print(json.dumps({"config": sys.stdin.read()}))' <<< "$VALID_YAML_V2")"
+VALID_PAYLOAD_V2="$(python3 -c 'import json,sys; print(json.dumps({"config": sys.stdin.read(), "name": "Smoke Profile V2"}))' <<< "$VALID_YAML_V2")"
 pub_v2_resp="$(curl -fsS -b "$COOKIE_JAR" -X POST \
   -H "Content-Type: application/json" \
   -H "Origin: ${BASE}" \
@@ -343,6 +345,22 @@ import json, sys
 data = json.loads(sys.argv[1])
 assert data["subscription"]["path"] == "/sub/" + sys.argv[2], "Token changed on re-publish!"
 assert data["subscription"]["revision"] == 2
+assert data["subscription"].get("name") == "Smoke Profile V2"
+PY
+
+# Verify history lists newest-first (rev 2 active, rev 1 historical) without tokens/YAML/paths
+hist_resp="$(curl -fsS -b "$COOKIE_JAR" "${BASE}/api/v1/local-sub/history")"
+python3 - "$hist_resp" "$TOK1" <<'PY'
+import json, sys
+raw = sys.argv[1]
+tok = sys.argv[2]
+assert tok not in raw and "DUMMY_ALPHA_TOKEN_999" not in raw and "gen-" not in raw
+data = json.loads(raw)
+items = data.get("items") or []
+assert len(items) == 2 and data.get("activeRevision") == 2 and data.get("maxEntries") == 10
+assert items[0]["revision"] == 2 and items[0]["current"] is True and items[0].get("name") == "Smoke Profile V2"
+assert items[1]["revision"] == 1 and items[1]["current"] is False and items[1].get("name") == "Smoke Profile V1"
+print("    OK: history metadata lists rev 2 (active) and rev 1 without leaking tokens/YAML")
 PY
 
 # Capture logs before restart, recreate container on same /data mount
@@ -354,23 +372,36 @@ dl_after_restart="$(curl -fsS "${SUB_BASE}/sub/${TOK1}")"
 echo "$dl_after_restart" | grep -q "updated-revision-marker"
 echo "    OK: stable subscription URL & updated YAML survived container restart"
 
-echo "==> [10/12] Verifying subscription port rejects missing/wrong tokens AND all admin UI/API paths"
-for p in "/sub" "/sub/" "/sub/wrong-token" "/" "/login" "/client-config-editor" "/healthz" "/api/v1/local-sub" "/api/v1/local-sub/content" "/api/v1/mihomo/validate" "/api/v1/mihomo/version"; do
+echo "==> [10/12] Verifying subscription port rejects missing/wrong tokens AND all admin UI/API/history paths"
+for p in "/sub" "/sub/" "/sub/wrong-token" "/" "/login" "/client-config-editor" "/healthz" "/api/v1/local-sub" "/api/v1/local-sub/content" "/api/v1/local-sub/history" "/api/v1/local-sub/history/1" "/api/v1/mihomo/validate" "/api/v1/mihomo/version"; do
   code="$(curl -s -o /dev/null -w '%{http_code}' "${SUB_BASE}${p}")"
   if [ "$code" != "404" ]; then
     echo "ERROR: subscription port ${p} returned ${code}, want 404" >&2
     exit 1
   fi
 done
-echo "    OK: subscription port strictly isolated (all admin/invalid paths 404)"
+echo "    OK: subscription port strictly isolated (all admin/history/invalid paths 404)"
 
-echo "==> [11/12] Verifying token rotation & revocation"
+echo "==> [11/12] Verifying history read after restart preserves active version/token, plus rotation & revocation"
 # Re-authenticate after container restart (session secret was ephemeral)
 curl -fsS -c "$COOKIE_JAR" -X POST \
   -H "Content-Type: application/json" \
   -H "Origin: ${BASE}" \
   -d "{\"password\":\"${TEST_PW}\"}" \
   "${BASE}/api/v1/local-auth/login" >/dev/null
+
+# Read historical revision 1 via admin API and confirm active rev 2 & TOK1 remain untouched
+hist1_resp="$(curl -fsS -b "$COOKIE_JAR" "${BASE}/api/v1/local-sub/history/1")"
+python3 - "$VALID_YAML_V1" "$hist1_resp" "$TOK1" <<'PY'
+import json, sys
+raw = sys.argv[2]
+assert sys.argv[3] not in raw, "Token leaked in history/1 response!"
+data = json.loads(raw)
+assert data.get("revision") == 1 and data.get("current") is False and data.get("name") == "Smoke Profile V1"
+assert data.get("config", "").rstrip("\n") == sys.argv[1].rstrip("\n")
+print("    OK: admin history/1 returned exact rev 1 YAML & metadata after restart")
+PY
+curl -fsS "${SUB_BASE}/sub/${TOK1}" | grep -q "updated-revision-marker"
 
 rot_resp="$(curl -fsS -b "$COOKIE_JAR" -X POST \
   -H "Origin: ${BASE}" \
@@ -393,13 +424,13 @@ curl -fsS -b "$COOKIE_JAR" -X POST \
 test "$(curl -s -o /dev/null -w '%{http_code}' "${SUB_BASE}/sub/${TOK2}")" = "404"
 echo "    OK: rotation invalidated old token & revocation disabled active token"
 
-echo "==> [12/12] Verifying container logs contain no passwords, tokens, or YAML secrets"
+echo "==> [12/12] Verifying container logs contain no passwords, tokens, config names, or YAML secrets"
 docker logs "$CONTAINER" >> "$LOG_CAPTURE" 2>&1
-for secret in "$TEST_PW" "$TOK1" "$TOK2" "DUMMY_ALPHA_TOKEN_999" "DUMMY_ENTRY_PASSWORD_SECRET" "MUST_NOT_LEAK_TOKEN_XYZ" "MUST_NOT_LEAK_PASS_XYZ"; do
+for secret in "$TEST_PW" "$TOK1" "$TOK2" "Smoke Profile V1" "Smoke Profile V2" "DUMMY_ALPHA_TOKEN_999" "DUMMY_ENTRY_PASSWORD_SECRET" "MUST_NOT_LEAK_TOKEN_XYZ" "MUST_NOT_LEAK_PASS_XYZ"; do
   if grep -Fq "$secret" "$LOG_CAPTURE"; then
     echo "ERROR: container logs leaked secret: ${secret}" >&2
     exit 1
   fi
 done
-echo "    OK: zero secrets or subscription tokens leaked in container logs"
+echo "    OK: zero secrets, config names, or subscription tokens leaked in container logs"
 echo "==> ALL NAS CONTAINER SMOKE CHECKS PASSED!"

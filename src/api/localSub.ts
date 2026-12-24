@@ -1,5 +1,5 @@
 // Authenticated admin API for NAS local subscription publishing,
-// token rotation, and revocation.
+// publication history (latest 10 revisions), token rotation, and revocation.
 
 import { API_BASE_URL } from './client';
 import type { ValidateResult } from './mihomo';
@@ -7,6 +7,7 @@ import type { ValidateResult } from './mihomo';
 export interface LocalSubStatus {
   published: boolean;
   active: boolean;
+  name?: string;
   url?: string;
   path?: string;
   baseUrlConfigured: boolean;
@@ -17,13 +18,30 @@ export interface LocalSubStatus {
   sha256?: string;
 }
 
+export interface LocalSubHistoryItem {
+  revision: number;
+  name?: string;
+  publishedAt: string;
+  sizeBytes: number;
+  sha256: string;
+  current: boolean;
+}
+
+export interface LocalSubHistoryList {
+  items: LocalSubHistoryItem[];
+  activeRevision: number;
+  maxEntries: number;
+}
+
 export interface LocalSubContent {
   config: string;
+  name?: string;
   revision: number;
   publishedAt?: string;
   updatedAt?: string;
   sizeBytes: number;
   sha256: string;
+  current?: boolean;
 }
 
 export type LocalPublishOutcome =
@@ -73,14 +91,54 @@ export async function fetchLocalSubContent(): Promise<LocalSubContent> {
   return body;
 }
 
-export async function publishLocalSub(config: string): Promise<LocalPublishOutcome> {
+export async function fetchLocalSubHistory(): Promise<LocalSubHistoryList> {
+  const response = await fetch(`${API_BASE_URL}/api/v1/local-sub/history`, {
+    headers: { Accept: 'application/json' },
+    credentials: 'same-origin',
+  });
+  const body = (await response.json().catch(() => ({}))) as Partial<LocalSubHistoryList> & {
+    error?: { message?: string };
+  };
+  if (!response.ok) {
+    throw new Error(body.error?.message || `HTTP ${response.status}`);
+  }
+  return {
+    items: Array.isArray(body.items) ? body.items : [],
+    activeRevision: typeof body.activeRevision === 'number' ? body.activeRevision : 0,
+    maxEntries: typeof body.maxEntries === 'number' ? body.maxEntries : 10,
+  };
+}
+
+export async function fetchLocalSubRevision(revision: number): Promise<LocalSubContent> {
+  if (!Number.isInteger(revision) || revision <= 0) {
+    throw new Error('invalid revision');
+  }
+  const response = await fetch(`${API_BASE_URL}/api/v1/local-sub/history/${revision}`, {
+    headers: { Accept: 'application/json' },
+    credentials: 'same-origin',
+  });
+  const body = (await response.json().catch(() => ({}))) as LocalSubContent & {
+    error?: { message?: string };
+  };
+  if (!response.ok) {
+    throw new Error(body.error?.message || `HTTP ${response.status}`);
+  }
+  return body;
+}
+
+export async function publishLocalSub(
+  config: string,
+  name?: string,
+): Promise<LocalPublishOutcome> {
   let response: Response;
+  const trimmedName = name?.trim() ?? '';
+  const payload = trimmedName ? { config, name: trimmedName } : { config };
   try {
     response = await fetch(`${API_BASE_URL}/api/v1/local-sub/publish`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
       credentials: 'same-origin',
-      body: JSON.stringify({ config }),
+      body: JSON.stringify(payload),
     });
   } catch {
     return { kind: 'error', message: 'network error' };

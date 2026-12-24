@@ -50,7 +50,31 @@
       "loadConfirmMessage": "当前浏览器草稿与 NAS 已发布配置（版本 #{{rev}}）不同。载入将覆盖当前编辑器中未发布的本地修改，确认继续吗？",
       "loadConfirmButton": "确认载入并替换",
       "loadSuccess": "已从 NAS 载入已发布配置（版本 #{{rev}}）到可视化编辑器",
-      "loadParseFailed": "解析已发布 YAML 失败：{{message}}"
+      "loadParseFailed": "解析已发布 YAML 失败：{{message}}",
+      "configNameLabel": "配置名称（可选，仅保存为元数据）",
+      "configNameShort": "配置名称",
+      "configNameHint": "用于首页已发布历史与编辑器标题识别，不会写入 YAML，也不改变订阅令牌或路径。"
+    },
+    "title": {
+      "editLabel": "编辑配置名称",
+      "editTooltip": "点击修改配置名称（仅本地草稿与发布元数据，不写入 YAML）",
+      "placeholder": "输入配置名称（例如：家庭主力配置）"
+    },
+    "history": {
+      "title": "已发布配置",
+      "subtitle": "展示最近保留的成功发布记录（最新优先）。打开任意历史版本仅载入新的编辑器草稿，不会自动发布或轮换订阅令牌。",
+      "retentionBadge": "保留最近 {{max}} 次发布",
+      "refresh": "刷新",
+      "loading": "正在读取已发布记录…",
+      "loadFailed": "读取已发布记录失败，请重试",
+      "emptyTitle": "暂无已发布配置",
+      "emptyHint": "进入客户端配置编辑器完成配置并点击「发布订阅」后，校验通过的发布版本会显示在此处。",
+      "activeBadge": "当前生效",
+      "openEdit": "打开编辑",
+      "loadedDraftNotice": "已将历史版本 #{{rev}} 载入到当前编辑草稿；线上生效版本与订阅链接保持不变，如需生效请显式点击「发布订阅」。",
+      "replaceDraftTitle": "替换当前未发布的本地草稿？",
+      "replaceDraftMessage": "当前浏览器标签页已有未发布的草稿修改。载入历史版本 #{{rev}} 将替换本地草稿内容（不会影响线上生效的订阅配置或令牌），确认继续吗？",
+      "replaceDraftConfirm": "载入历史版本到草稿"
     }
   },
   "nav": {
@@ -1005,6 +1029,32 @@
       "nameRequired": "代理必须有名称",
       "duplicateName": "配置中已有名为「{{name}}」的项，请换一个名称。",
       "reservedName": "「{{name}}」是 mihomo 自带的出站名称，请换一个名称。"
+    },
+    "regionFlag": {
+      "label": "国家 / 地区旗帜前缀（可选）",
+      "description": "仅在显式选择时为节点名称添加标准 Unicode 地区旗帜前缀（不新增任何自定义 YAML 字段）；Windows 上同时显示 ISO 代码以便识别。",
+      "none": "无旗帜（保持原名称）",
+      "noneOption": "无旗帜 / 清除前缀",
+      "clear": "清除旗帜",
+      "preview": "名称预览",
+      "emptyPreview": "（空）",
+      "isoBadgeTitle": "ISO 3166-1 二位地区代码（Windows 字体不支持国旗 Emoji 时亦可清晰识别）",
+      "searchPlaceholder": "搜索国家/地区或 ISO 代码（如 HK、日本、US）…",
+      "clearSearch": "清空搜索",
+      "noResults": "未找到匹配的国家或地区"
+    },
+    "renameWarning": {
+      "title": "重命名提示：以下非精确/正则引用不会自动改写，保存后请按需核对：",
+      "savedNotice": "节点已重命名并更新全部精确引用；以下位置存在正则或未建模引用，未自动改写：",
+      "kind": {
+        "group-filter": "策略组筛选正则：{{location}}",
+        "provider-filter": "代理集合筛选正则：{{location}}",
+        "dns-proxy-fragment": "DNS 上游 #代理 后缀：{{location}}",
+        "inline-rule-provider": "内联规则集内容：{{location}}",
+        "extension": "未建模顶层扩展段：{{location}}",
+        "sub-rule-policy": "SUB-RULE 规则目标：{{location}}",
+        "shared-old-name": "原名称「{{location}}」仍被其他节点或策略组共享，已有引用保留给同名项"
+      }
     },
     "dial": {
       "interfaceName": {

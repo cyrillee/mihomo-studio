@@ -87,6 +87,8 @@ func New(cfg *config.Config, runner mihomo.Runner, store *substore.Store, logger
 	mux.HandleFunc("/api/v1/geosite", s.requireAPIAuth(s.handleGeosite))
 	mux.HandleFunc("/api/v1/local-sub", s.requireAPIAuth(s.handleLocalSubStatus))
 	mux.HandleFunc("/api/v1/local-sub/content", s.requireAPIAuth(s.handleLocalSubContent))
+	mux.HandleFunc("/api/v1/local-sub/history", s.requireAPIAuth(s.handleLocalSubHistoryList))
+	mux.HandleFunc("/api/v1/local-sub/history/", s.requireAPIAuth(s.handleLocalSubHistoryItem))
 	mux.HandleFunc("/api/v1/local-sub/publish", s.requireAPIAuth(s.handleLocalSubPublish))
 	mux.HandleFunc("/api/v1/local-sub/rotate", s.requireAPIAuth(s.handleLocalSubRotate))
 	mux.HandleFunc("/api/v1/local-sub/revoke", s.requireAPIAuth(s.handleLocalSubRevoke))
@@ -314,9 +316,15 @@ func (s *Server) requireAPIAuth(next http.HandlerFunc) http.HandlerFunc {
 
 type validateRequest struct {
 	Config *string `json:"config"`
+	Name   string  `json:"name,omitempty"`
 }
 
 func (s *Server) decodeConfigBody(w http.ResponseWriter, r *http.Request, reqID string) ([]byte, bool) {
+	cfg, _, ok := s.decodePublishBody(w, r, reqID)
+	return cfg, ok
+}
+
+func (s *Server) decodePublishBody(w http.ResponseWriter, r *http.Request, reqID string) ([]byte, string, bool) {
 	r.Body = http.MaxBytesReader(w, r.Body, s.cfg.ValidateMaxBytes)
 	var req validateRequest
 	dec := json.NewDecoder(r.Body)
@@ -324,20 +332,20 @@ func (s *Server) decodeConfigBody(w http.ResponseWriter, r *http.Request, reqID 
 		var maxErr *http.MaxBytesError
 		if errors.As(err, &maxErr) {
 			writeError(w, reqID, http.StatusRequestEntityTooLarge, "bad_request", "config payload exceeds size limit")
-			return nil, false
+			return nil, "", false
 		}
 		writeError(w, reqID, http.StatusBadRequest, "bad_request", "invalid JSON body")
-		return nil, false
+		return nil, "", false
 	}
 	if err := dec.Decode(&struct{}{}); err != io.EOF {
 		writeError(w, reqID, http.StatusBadRequest, "bad_request", "unexpected trailing JSON data")
-		return nil, false
+		return nil, "", false
 	}
 	if req.Config == nil || strings.TrimSpace(*req.Config) == "" {
 		writeError(w, reqID, http.StatusBadRequest, "bad_request", "config must not be empty")
-		return nil, false
+		return nil, "", false
 	}
-	return []byte(*req.Config), true
+	return []byte(*req.Config), req.Name, true
 }
 
 func (s *Server) handleMihomoValidate(w http.ResponseWriter, r *http.Request) {
@@ -457,6 +465,76 @@ func (s *Server) handleLocalSubContent(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, content)
 }
 
+func (s *Server) handleLocalSubHistoryList(w http.ResponseWriter, r *http.Request) {
+	reqID := w.Header().Get("X-Request-ID")
+	if r.Method != http.MethodGet {
+		writeError(w, reqID, http.StatusMethodNotAllowed, "method_not_allowed", "method not allowed")
+		return
+	}
+	if s.store == nil {
+		writeError(w, reqID, http.StatusServiceUnavailable, "unavailable", "subscription storage is not configured")
+		return
+	}
+	st := s.store.Status()
+	w.Header().Set("Cache-Control", "no-store")
+	writeJSON(w, http.StatusOK, map[string]any{
+		"items":          s.store.ListHistory(),
+		"activeRevision": st.Revision,
+		"maxEntries":     substore.MaxHistoryEntries,
+	})
+}
+
+func parseStrictRevision(raw string) (int, bool) {
+	if len(raw) == 0 || len(raw) > 9 || raw[0] == '0' {
+		return 0, false
+	}
+	for i := 0; i < len(raw); i++ {
+		if raw[i] < '0' || raw[i] > '9' {
+			return 0, false
+		}
+	}
+	n, err := strconv.Atoi(raw)
+	if err != nil || n <= 0 {
+		return 0, false
+	}
+	return n, true
+}
+
+func (s *Server) handleLocalSubHistoryItem(w http.ResponseWriter, r *http.Request) {
+	reqID := w.Header().Get("X-Request-ID")
+	if r.Method != http.MethodGet {
+		writeError(w, reqID, http.StatusMethodNotAllowed, "method_not_allowed", "method not allowed")
+		return
+	}
+	if s.store == nil {
+		writeError(w, reqID, http.StatusServiceUnavailable, "unavailable", "subscription storage is not configured")
+		return
+	}
+
+	rawRev := strings.TrimPrefix(r.URL.Path, "/api/v1/local-sub/history/")
+	rev, ok := parseStrictRevision(rawRev)
+	if !ok {
+		writeError(w, reqID, http.StatusBadRequest, "bad_request", "invalid revision identifier")
+		return
+	}
+
+	content, err := s.store.ReadRevision(rev, s.cfg.ValidateMaxBytes)
+	if err != nil {
+		if errors.Is(err, substore.ErrRevisionNotFound) {
+			writeError(w, reqID, http.StatusNotFound, "not_found", "published revision not found")
+			return
+		}
+		s.logger.Error("local_sub_history_read_error",
+			slog.String("request_id", reqID),
+			slog.Int("revision", rev),
+		)
+		writeError(w, reqID, http.StatusInternalServerError, "storage_error", "failed to load published revision")
+		return
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	writeJSON(w, http.StatusOK, content)
+}
+
 func (s *Server) handleLocalSubPublish(w http.ResponseWriter, r *http.Request) {
 	reqID := w.Header().Get("X-Request-ID")
 	if r.Method != http.MethodPost {
@@ -473,7 +551,7 @@ func (s *Server) handleLocalSubPublish(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	cfgBytes, ok := s.decodeConfigBody(w, r, reqID)
+	cfgBytes, cfgName, ok := s.decodePublishBody(w, r, reqID)
 	if !ok {
 		return
 	}
@@ -513,7 +591,7 @@ func (s *Server) handleLocalSubPublish(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	status, err := s.store.Publish(cfgBytes)
+	status, err := s.store.Publish(cfgBytes, cfgName)
 	if err != nil {
 		s.logger.Error("local_sub_publish_write_error",
 			slog.String("request_id", reqID),
