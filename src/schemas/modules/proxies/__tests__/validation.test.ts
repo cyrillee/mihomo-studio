@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { createEmptyIR, type ProxyNode } from '../../../../core/ir';
+import { createDefaultIR, type ProxyNode } from '../../../../core/ir';
 import { MihomoYAMLImporter } from '../../../../core/importers/mihomo';
 import { MihomoExporter } from '../../../../core/exporters/mihomo';
 import { evaluateShowIf } from '../../../../hooks/useConditionalField';
@@ -374,7 +374,7 @@ proxy-groups:
     );
 
     // Reset global store
-    useIRStore.setState({ ir: createEmptyIR() });
+    useIRStore.setState({ ir: createDefaultIR() });
   });
 
   it('defines all proxy.validation message keys in both zh and en locales', () => {
