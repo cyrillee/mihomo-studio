@@ -1028,7 +1028,13 @@
     "validation": {
       "nameRequired": "A proxy needs a name",
       "duplicateName": "Something else in this config is already named \"{{name}}\". Pick another name.",
-      "reservedName": "\"{{name}}\" is one of mihomo's own outbounds. Pick another name."
+      "reservedName": "\"{{name}}\" is one of mihomo's own outbounds. Pick another name.",
+      "fieldRequired": "{{label}} is required.",
+      "fieldNumber": "{{label}} must be a valid number.",
+      "fieldRange": "{{label}} must be between {{min}} and {{max}}.",
+      "fieldMin": "{{label}} must be at least {{min}}.",
+      "fieldMax": "{{label}} must be at most {{max}}.",
+      "fieldPattern": "{{label}} has an invalid format."
     },
     "regionFlag": {
       "label": "Country / Region Flag Prefix (Optional)",

@@ -23,17 +23,23 @@ function evaluateCondition(
   }
 }
 
+// Pure condition evaluator shared by conditional field rendering and validation.
+export function evaluateShowIf(
+  showIf: ShowIfCondition | ShowIfCondition[] | undefined,
+  formValues: Record<string, any>
+): boolean {
+  if (!showIf) return true;
+
+  const conditions = Array.isArray(showIf) ? showIf : [showIf];
+
+  // All conditions must be true (AND logic)
+  return conditions.every((condition) => evaluateCondition(condition, formValues));
+}
+
 // Hook to check if a field should be shown based on showIf conditions
 export function useConditionalField(
   showIf: ShowIfCondition | ShowIfCondition[] | undefined,
   formValues: Record<string, any>
 ): boolean {
-  return useMemo(() => {
-    if (!showIf) return true;
-
-    const conditions = Array.isArray(showIf) ? showIf : [showIf];
-
-    // All conditions must be true (AND logic)
-    return conditions.every((condition) => evaluateCondition(condition, formValues));
-  }, [showIf, formValues]);
+  return useMemo(() => evaluateShowIf(showIf, formValues), [showIf, formValues]);
 }

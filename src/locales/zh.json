@@ -1028,7 +1028,13 @@
     "validation": {
       "nameRequired": "代理必须有名称",
       "duplicateName": "配置中已有名为「{{name}}」的项，请换一个名称。",
-      "reservedName": "「{{name}}」是 mihomo 自带的出站名称，请换一个名称。"
+      "reservedName": "「{{name}}」是 mihomo 自带的出站名称，请换一个名称。",
+      "fieldRequired": "请填写「{{label}}」。",
+      "fieldNumber": "「{{label}}」必须是有效的数字。",
+      "fieldRange": "「{{label}}」必须在 {{min}} 到 {{max}} 之间。",
+      "fieldMin": "「{{label}}」不能小于 {{min}}。",
+      "fieldMax": "「{{label}}」不能大于 {{max}}。",
+      "fieldPattern": "「{{label}}」格式不正确。"
     },
     "regionFlag": {
       "label": "国家 / 地区旗帜前缀（可选）",
