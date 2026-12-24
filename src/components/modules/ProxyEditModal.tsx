@@ -8,6 +8,7 @@ import { deleteNestedValue, isClearedValue, setNestedValue } from '../../core/ir
 import { useIRStore } from '../../store/irStore';
 import { getProtocolSchema } from '../../schemas/modules/proxies';
 import { groupProxyFieldsBySection, PROXY_SECTION_TITLE_KEYS } from '../../schemas/modules/proxies/sections';
+import { validateProxyDraft } from '../../schemas/modules/proxies/validation';
 import { ConditionalField } from '../form/ConditionalField';
 import { CancelButton, PrimaryButton } from '../common/DialogButtons';
 import { RegionFlagSelector } from '../common/RegionFlagSelector';
@@ -80,48 +81,8 @@ export function ProxyEditModal({
     onClose();
   };
 
-  // Validates every visible field from the draft before anything is written.
-  // Number fields are the reason this exists: they used to coerce a cleared
-  // input to `0`, so the modal must now catch the invalid states a real save
-  // could otherwise persist.
-  const validateDraft = (): string | null => {
-    for (const field of schema ?? []) {
-      const value = getNestedValue(draft, field.fieldKey);
-
-      if (field.required && isClearedValue(value)) {
-        return t('proxy.validation.fieldRequired', { label: t(field.label) });
-      }
-
-      if ((field.type === 'number' || field.type === 'port') && !isClearedValue(value)) {
-        if (typeof value !== 'number' || !Number.isFinite(value)) {
-          return t('proxy.validation.fieldNumber', { label: t(field.label) });
-        }
-        const min = field.min ?? (field.type === 'port' ? 1 : undefined);
-        const max = field.max ?? (field.type === 'port' ? 65535 : undefined);
-        if ((min !== undefined && value < min) || (max !== undefined && value > max)) {
-          return t('proxy.validation.fieldRange', {
-            label: t(field.label),
-            min: min ?? '',
-            max: max ?? '',
-          });
-        }
-      }
-
-      if (field.pattern && !isClearedValue(value)) {
-        let matches = false;
-        try {
-          matches = new RegExp(field.pattern).test(String(value));
-        } catch {
-          matches = false;
-        }
-        if (!matches) return t('proxy.validation.fieldPattern', { label: t(field.label) });
-      }
-    }
-    return null;
-  };
-
   const handleSave = () => {
-    const validationError = validateDraft();
+    const validationError = validateProxyDraft(schema, draft, t);
     if (validationError) {
       setFieldError(validationError);
       return;
