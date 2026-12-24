@@ -1,0 +1,290 @@
+name: Mirror Verified NAS Image to Private Registry
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - ".github/workflows/nas-mirror.yml"
+      - "scripts/validate-mirror-inputs.sh"
+      - "scripts/test-validate-mirror-inputs.sh"
+      - "scripts/mirror-prepush-guard.sh"
+      - "scripts/test-mirror-prepush-guard.sh"
+      - "scripts/validate-docker-tag.sh"
+      - "scripts/test-validate-docker-tag.sh"
+  workflow_dispatch:
+    inputs:
+      source_run_id:
+        description: "Completed successful nas-image.yml workflow_dispatch run ID"
+        required: true
+        default: "51509129119"
+        type: string
+      image_tag:
+        description: "Verified image version tag from the source run (e.g. nas-v1.19.35)"
+        required: true
+        default: "nas-v1.19.35"
+        type: string
+      expected_commit:
+        description: "Expected 40-char main commit SHA of the source run"
+        required: true
+        default: "6614bcc90d5807b3763eb002a8dba43c2785d5ad"
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: nas-mirror-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  validate-mirror-scripts:
+    name: Validate Mirror Scripts & Guard (PR-Safe, No Secrets)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Run Docker tag, mirror input, and pre-push guard unit tests
+        run: |
+          set -euo pipefail
+          bash scripts/test-validate-docker-tag.sh
+          bash scripts/test-validate-mirror-inputs.sh
+          bash scripts/test-mirror-prepush-guard.sh
+
+  mirror:
+    name: Verify & Mirror Exact linux/amd64 Image Artifact
+    needs: validate-mirror-scripts
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Preflight secrets and strictly validate workflow inputs via env
+        id: preflight
+        env:
+          RAW_RUN_ID: ${{ inputs.source_run_id }}
+          RAW_IMAGE_TAG: ${{ inputs.image_tag }}
+          RAW_EXPECTED_COMMIT: ${{ inputs.expected_commit }}
+          REGISTRY_HOST: ${{ secrets.REGISTRY_HOST }}
+          REGISTRY_USERNAME: ${{ secrets.REGISTRY_USERNAME }}
+          REGISTRY_PASSWORD: ${{ secrets.REGISTRY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          missing=()
+          [ -n "${REGISTRY_HOST}" ] || missing+=("REGISTRY_HOST")
+          [ -n "${REGISTRY_USERNAME}" ] || missing+=("REGISTRY_USERNAME")
+          [ -n "${REGISTRY_PASSWORD}" ] || missing+=("REGISTRY_PASSWORD")
+          if [ "${#missing[@]}" -gt 0 ]; then
+            echo "::error::Missing required repository Actions secret(s): ${missing[*]}. Please add REGISTRY_HOST, REGISTRY_USERNAME, and REGISTRY_PASSWORD under Settings -> Secrets and variables -> Actions before running this workflow." >&2
+            exit 1
+          fi
+
+          # Defense-in-depth log masking in addition to GitHub Actions native secret masking.
+          printf '::add-mask::%s\n' "${REGISTRY_HOST}"
+          bash scripts/validate-mirror-inputs.sh --registry-host "${REGISTRY_HOST}" >/dev/null
+
+          SAFE_RUN_ID="$(bash scripts/validate-mirror-inputs.sh --run-id "${RAW_RUN_ID}")"
+          SAFE_TAG="$(bash scripts/validate-docker-tag.sh "${RAW_IMAGE_TAG}")"
+          SAFE_COMMIT="$(bash scripts/validate-mirror-inputs.sh --commit "${RAW_EXPECTED_COMMIT}")"
+
+          REPO_LOWER="$(printf '%s' "${GITHUB_REPOSITORY}" | tr '[:upper:]' '[:lower:]')"
+          SHORT_SHA="$(printf '%s' "${SAFE_COMMIT}" | cut -c1-12)"
+          ARTIFACT_NAME="mihomo-studio-nas-linux-amd64-${SAFE_TAG}"
+          TAR_NAME="mihomo-studio-nas-linux-amd64-${SAFE_TAG}-${SHORT_SHA}.tar.gz"
+
+          {
+            printf 'source_run_id=%s\n' "${SAFE_RUN_ID}"
+            printf 'version_tag=%s\n' "${SAFE_TAG}"
+            printf 'expected_commit=%s\n' "${SAFE_COMMIT}"
+            printf 'short_sha=%s\n' "${SHORT_SHA}"
+            printf 'sha_tag=sha-%s\n' "${SHORT_SHA}"
+            printf 'repo=%s\n' "${REPO_LOWER}"
+            printf 'artifact_name=%s\n' "${ARTIFACT_NAME}"
+            printf 'tar_name=%s\n' "${TAR_NAME}"
+            printf 'source_image_version=ghcr.io/%s:%s\n' "${REPO_LOWER}" "${SAFE_TAG}"
+            printf 'source_image_sha=ghcr.io/%s:sha-%s\n' "${REPO_LOWER}" "${SHORT_SHA}"
+          } >> "${GITHUB_OUTPUT}"
+
+      - name: Verify source nas-image.yml workflow_id, run identity, status, branch, commit, and artifact
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          SOURCE_RUN_ID: ${{ steps.preflight.outputs.source_run_id }}
+          EXPECTED_COMMIT: ${{ steps.preflight.outputs.expected_commit }}
+          REPO_LOWER: ${{ steps.preflight.outputs.repo }}
+          ARTIFACT_NAME: ${{ steps.preflight.outputs.artifact_name }}
+        run: |
+          set -euo pipefail
+          wf_json="$(gh api "repos/${GITHUB_REPOSITORY}/actions/workflows/nas-image.yml")"
+          expected_wf_id="$(printf '%s' "${wf_json}" | jq -r '.id // empty')"
+          expected_wf_path="$(printf '%s' "${wf_json}" | jq -r '.path // empty')"
+          if [[ ! "${expected_wf_id}" =~ ^[1-9][0-9]*$ ]] || [ "${expected_wf_path}" != ".github/workflows/nas-image.yml" ]; then
+            echo "ERROR: failed to resolve expected workflow nas-image.yml (id='${expected_wf_id}', path='${expected_wf_path}')" >&2
+            exit 1
+          fi
+
+          run_json="$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${SOURCE_RUN_ID}")"
+          run_wf_id="$(printf '%s' "${run_json}" | jq -r '.workflow_id // empty')"
+          run_status="$(printf '%s' "${run_json}" | jq -r '.status // empty')"
+          run_conclusion="$(printf '%s' "${run_json}" | jq -r '.conclusion // empty')"
+          run_event="$(printf '%s' "${run_json}" | jq -r '.event // empty')"
+          run_path="$(printf '%s' "${run_json}" | jq -r '.path // empty')"
+          run_branch="$(printf '%s' "${run_json}" | jq -r '.head_branch // empty')"
+          run_sha="$(printf '%s' "${run_json}" | jq -r '.head_sha // empty')"
+          run_repo="$(printf '%s' "${run_json}" | jq -r '(.repository.full_name // empty) | ascii_downcase')"
+
+          if [ "${run_repo}" != "${REPO_LOWER}" ]; then
+            echo "ERROR: source run repo mismatch (got '${run_repo}', want '${REPO_LOWER}')" >&2
+            exit 1
+          fi
+          if [ "${run_wf_id}" != "${expected_wf_id}" ]; then
+            echo "ERROR: source run workflow_id mismatch (got '${run_wf_id}', want '${expected_wf_id}')" >&2
+            exit 1
+          fi
+          if [ "${run_path}" != "${expected_wf_path}" ] && [ "${run_path}" != "${expected_wf_path}@refs/heads/main" ]; then
+            echo "ERROR: source run workflow path mismatch (got '${run_path}', want '${expected_wf_path}' or '${expected_wf_path}@refs/heads/main')" >&2
+            exit 1
+          fi
+          if [ "${run_event}" != "workflow_dispatch" ]; then
+            echo "ERROR: source run event must be 'workflow_dispatch' (got '${run_event}')" >&2
+            exit 1
+          fi
+          if [ "${run_status}" != "completed" ] || [ "${run_conclusion}" != "success" ]; then
+            echo "ERROR: source run is not completed/success (status='${run_status}', conclusion='${run_conclusion}')" >&2
+            exit 1
+          fi
+          if [ "${run_branch}" != "main" ]; then
+            echo "ERROR: source run head_branch must be 'main' (got '${run_branch}')" >&2
+            exit 1
+          fi
+          if [ "${run_sha}" != "${EXPECTED_COMMIT}" ]; then
+            echo "ERROR: source run head_sha mismatch (got '${run_sha}', want '${EXPECTED_COMMIT}')" >&2
+            exit 1
+          fi
+
+          artifacts_json="$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${SOURCE_RUN_ID}/artifacts?per_page=100")"
+          matched_count="$(printf '%s' "${artifacts_json}" | jq -r --arg name "${ARTIFACT_NAME}" \
+            '[.artifacts[] | select(.name == $name and .expired == false and (.size_in_bytes // 0) > 0)] | length')"
+          if [ "${matched_count}" != "1" ]; then
+            echo "ERROR: expected exactly 1 unexpired artifact named '${ARTIFACT_NAME}' on run ${SOURCE_RUN_ID}, found ${matched_count}" >&2
+            exit 1
+          fi
+
+          echo "Verified source run ${SOURCE_RUN_ID}: repo=${run_repo}, workflow_id=${run_wf_id}, path=${run_path}, event=${run_event}, branch=${run_branch}, commit=${run_sha}, artifact=${ARTIFACT_NAME}"
+
+      - name: Download exact verified linux/amd64 image tarball artifact
+        uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          repository: ${{ github.repository }}
+          run-id: ${{ steps.preflight.outputs.source_run_id }}
+          name: ${{ steps.preflight.outputs.artifact_name }}
+          path: dist-image
+
+      - name: Verify tarball SHA-256 and loaded image architecture, ID, and tags (no rebuild)
+        id: load
+        env:
+          TAR_NAME: ${{ steps.preflight.outputs.tar_name }}
+          SOURCE_IMAGE_VERSION: ${{ steps.preflight.outputs.source_image_version }}
+          SOURCE_IMAGE_SHA: ${{ steps.preflight.outputs.source_image_sha }}
+        run: |
+          set -euo pipefail
+          if [ ! -f "dist-image/${TAR_NAME}" ] || [ ! -f "dist-image/${TAR_NAME}.sha256" ]; then
+            echo "ERROR: expected tarball '${TAR_NAME}' and '.sha256' in downloaded artifact" >&2
+            ls -la dist-image/ >&2
+            exit 1
+          fi
+
+          (cd dist-image && sha256sum -c "${TAR_NAME}.sha256")
+          gzip -dc "dist-image/${TAR_NAME}" | docker load
+
+          VER_ID="$(docker image inspect --format '{{.Id}}' "${SOURCE_IMAGE_VERSION}")"
+          SHA_ID="$(docker image inspect --format '{{.Id}}' "${SOURCE_IMAGE_SHA}")"
+          if [ -z "${VER_ID}" ] || [ "${VER_ID}" != "${SHA_ID}" ]; then
+            echo "ERROR: loaded source tag IDs do not match (version=${VER_ID}, sha=${SHA_ID})" >&2
+            exit 1
+          fi
+
+          IMG_OS="$(docker image inspect --format '{{.Os}}' "${VER_ID}")"
+          IMG_ARCH="$(docker image inspect --format '{{.Architecture}}' "${VER_ID}")"
+          if [ "${IMG_OS}" != "linux" ] || [ "${IMG_ARCH}" != "amd64" ]; then
+            echo "ERROR: unexpected loaded image platform '${IMG_OS}/${IMG_ARCH}', expected 'linux/amd64'" >&2
+            exit 1
+          fi
+
+          REPO_TAGS_JSON="$(docker image inspect --format '{{json .RepoTags}}' "${VER_ID}")"
+          printf '%s' "${REPO_TAGS_JSON}" | jq -e --arg v "${SOURCE_IMAGE_VERSION}" --arg s "${SOURCE_IMAGE_SHA}" \
+            '(index($v) != null) and (index($s) != null)' >/dev/null
+
+          echo "Verified loaded image ID=${VER_ID} platform=${IMG_OS}/${IMG_ARCH} tags=[${SOURCE_IMAGE_VERSION}, ${SOURCE_IMAGE_SHA}]"
+          printf 'image_id=%s\n' "${VER_ID}" >> "${GITHUB_OUTPUT}"
+
+      - name: Login to private container registry
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ secrets.REGISTRY_HOST }}
+          username: ${{ secrets.REGISTRY_USERNAME }}
+          password: ${{ secrets.REGISTRY_PASSWORD }}
+
+      - name: Fail-closed pre-push guard on both destination tags
+        id: guard
+        env:
+          REGISTRY_HOST: ${{ secrets.REGISTRY_HOST }}
+          REPO_LOWER: ${{ steps.preflight.outputs.repo }}
+          VERSION_TAG: ${{ steps.preflight.outputs.version_tag }}
+          SHA_TAG: ${{ steps.preflight.outputs.sha_tag }}
+          EXPECTED_IMAGE_ID: ${{ steps.load.outputs.image_id }}
+        run: |
+          set -euo pipefail
+          bash scripts/mirror-prepush-guard.sh >> "${GITHUB_OUTPUT}"
+
+      - name: Re-tag exact verified image and push genuinely absent tags only
+        env:
+          REGISTRY_HOST: ${{ secrets.REGISTRY_HOST }}
+          REPO_LOWER: ${{ steps.preflight.outputs.repo }}
+          VERSION_TAG: ${{ steps.preflight.outputs.version_tag }}
+          SHA_TAG: ${{ steps.preflight.outputs.sha_tag }}
+          IMAGE_ID: ${{ steps.load.outputs.image_id }}
+          VERSION_ACTION: ${{ steps.guard.outputs.version_action }}
+          SHA_ACTION: ${{ steps.guard.outputs.sha_action }}
+          SOURCE_RUN_ID: ${{ steps.preflight.outputs.source_run_id }}
+          EXPECTED_COMMIT: ${{ steps.preflight.outputs.expected_commit }}
+        run: |
+          set -euo pipefail
+          if [ "${VERSION_ACTION}" != "PUSH" ] && [ "${VERSION_ACTION}" != "SKIP" ]; then
+            echo "ERROR: invalid version_action '${VERSION_ACTION}'; aborting fail-closed" >&2
+            exit 1
+          fi
+          if [ "${SHA_ACTION}" != "PUSH" ] && [ "${SHA_ACTION}" != "SKIP" ]; then
+            echo "ERROR: invalid sha_action '${SHA_ACTION}'; aborting fail-closed" >&2
+            exit 1
+          fi
+
+          push_if_needed() {
+            local tag="$1"
+            local action="$2"
+            if [ "${action}" = "SKIP" ]; then
+              echo "Skipped <REGISTRY_HOST>/${REPO_LOWER}:${tag} (already present with matching image ID ${IMAGE_ID})"
+              return 0
+            fi
+            local target="${REGISTRY_HOST}/${REPO_LOWER}:${tag}"
+            docker tag "${IMAGE_ID}" "${target}"
+            local tagged_id
+            tagged_id="$(docker image inspect --format '{{.Id}}' "${target}")"
+            if [ "${tagged_id}" != "${IMAGE_ID}" ]; then
+              echo "ERROR: re-tagged image ID mismatch for '${tag}' before push" >&2
+              exit 1
+            fi
+            docker push "${target}"
+            echo "Pushed <REGISTRY_HOST>/${REPO_LOWER}:${tag} (ID=${IMAGE_ID}, linux/amd64)"
+          }
+
+          push_if_needed "${VERSION_TAG}" "${VERSION_ACTION}"
+          push_if_needed "${SHA_TAG}" "${SHA_ACTION}"
+
+          echo "Mirror complete from run ${SOURCE_RUN_ID} (${EXPECTED_COMMIT}): version=${VERSION_ACTION}, sha=${SHA_ACTION}"
