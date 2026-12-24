@@ -536,6 +536,19 @@ export const PROXY_PROVIDER_OVERRIDE_FIELDS = [
   'ip-version',
 ];
 
+export const RULE_PROVIDER_FIELDS = [
+  'type',
+  'behavior',
+  'format',
+  'url',
+  'path',
+  'interval',
+  'proxy',
+  'size-limit',
+  'header',
+  'payload',
+];
+
 // Whatever is in `block` that `modelled` does not name.
 export function unmodelledKeys(
   block: Record<string, any> | undefined,

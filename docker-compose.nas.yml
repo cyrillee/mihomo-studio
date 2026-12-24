@@ -1,0 +1,91 @@
+# 群晖 DS224+ (Intel J4125 / linux/amd64) 单容器部署示例
+#
+# 安全默认（反向代理优先）：
+# - 管理端（18080）与独立订阅端（18081）默认均仅绑定 127.0.0.1，避免绕过群晖反向代理和 IP 白名单直接暴露到局域网/公网。
+# - 如需局域网直连（不经本机反向代理），可在 .env 中显式设置 NAS_ADMIN_BIND / NAS_SUB_BIND 为群晖局域网 IP（或 0.0.0.0）。
+# - 单个容器同时提供：
+#   1) 管理端口（默认 127.0.0.1:18080 -> 容器 8080）：可视化编辑界面 + 本地密码认证 + 真实 mihomo -t 校验 + 一键发布/载入已发布配置/轮换/撤销
+#   2) 独立订阅端口（默认 127.0.0.1:18081 -> 容器 8081）：仅响应 GET/HEAD /sub/<高熵令牌>，完全拒绝管理页面与 API，供 OpenClash / Stash 拉取
+# - 无需 PostgreSQL、无需 GitHub OAuth、不运行代理服务、不使用 host 网络、不开特权模式、不挂载 TUN 设备。
+#
+# 使用方式：
+# 1. 在同目录创建 data 目录并授权给容器非 root 用户（UID/GID 65532）：
+#      mkdir -p ./data && sudo chown 65532:65532 ./data && chmod 700 ./data
+# 2. 在同目录创建 .env 文件，写入你自己的凭据与反向代理地址（切勿使用弱口令或把 .env 提交到 Git）：
+#      NAS_AUTH_PASSWORD=请替换为高强度随机密码
+#      # 可选：若希望同时校验用户名，取消下一行注释
+#      # NAS_AUTH_USERNAME=admin
+#      # 可选：固定会话签名密钥，容器重启后无需重新登录（建议 32 位以上随机字符串）
+#      # NAS_SESSION_SECRET=请替换为随机长字符串
+#      # 推荐：配置 OpenClash / Stash 实际访问的反向代理 HTTPS 域名与外部端口（以下仅为占位示例，请替换为你的真实反代地址）
+#      NAS_SUB_BASE_URL=https://sub.example.com:8443
+#      # 可选：若需要局域网直连（不走本机反代），显式绑定局域网 IP 或 0.0.0.0
+#      # NAS_ADMIN_BIND=192.168.1.10
+#      # NAS_SUB_BIND=192.168.1.10
+#      # 推荐：使用本机群晖反向代理时，设为 127.0.0.1（若反代在 Docker 网桥内则加上对应网段）
+#      TRUSTED_PROXIES=127.0.0.1
+# 3. 启动：
+#      docker compose -f docker-compose.nas.yml up -d
+# 4. 反向代理建议（详见 README.nas.zh-CN.md）：
+#    - 管理端（127.0.0.1:18080）：接入群晖/Nginx 现有 IP 白名单反向代理，保留公司/家庭白名单策略
+#    - 订阅端（127.0.0.1:18081）：反向代理到 NAS_SUB_BASE_URL 对应的 HTTPS 地址与端口，并关闭或脱敏该路由的外部访问日志，防止 URL 中的订阅令牌写入反代日志
+
+services:
+  mihomo-studio-nas:
+    # 审查并通过 GitHub Actions 构建发布后，可直接使用 GHCR 镜像（或导入 Actions 产出的 tar 包）：
+    image: ${MIHOMO_STUDIO_IMAGE:-ghcr.io/cyrillee/mihomo-studio:nas-v1.19.35}
+    container_name: mihomo-studio-nas
+    platform: linux/amd64
+    restart: unless-stopped
+
+    ports:
+      # 管理端（默认仅监听 127.0.0.1，经本机群晖/Nginx 反代 + IP 白名单暴露）
+      - "${NAS_ADMIN_BIND:-127.0.0.1}:${NAS_PORT:-18080}:8080"
+      # 独立订阅下载端（默认仅监听 127.0.0.1，仅允许 GET/HEAD /sub/<token>，拒绝一切管理端路径）
+      - "${NAS_SUB_BIND:-127.0.0.1}:${NAS_SUB_PORT:-18081}:8081"
+
+    volumes:
+      # 持久化已发布的 YAML 不可变世代文件与原子提交指针 state.json（容器重启/镜像升级后订阅链接保持不变）
+      - "${NAS_DATA_HOST_DIR:-./data}:/data"
+
+    environment:
+      # 【必填】管理页面与 API 的同源本地访问密码；未设置时容器拒绝启动，绝无硬编码默认密码
+      NAS_AUTH_PASSWORD: "${NAS_AUTH_PASSWORD:?请在 .env 或环境变量中设置 NAS_AUTH_PASSWORD}"
+      # 【可选】如需用户名 + 密码登录，设置此项；留空则仅需输入密码
+      NAS_AUTH_USERNAME: "${NAS_AUTH_USERNAME:-}"
+      # 【可选】会话签名密钥；留空则每次启动自动生成随机密钥
+      NAS_SESSION_SECRET: "${NAS_SESSION_SECRET:-}"
+      # 【可选】会话有效期（默认 24h）
+      NAS_SESSION_TTL: "${NAS_SESSION_TTL:-24h}"
+      # 【可选】Cookie Secure 标志：auto（HTTPS 反代自动开启，局域网 HTTP 也可正常登录）| true | false
+      NAS_COOKIE_SECURE: "${NAS_COOKIE_SECURE:-auto}"
+
+      # 【推荐】独立订阅端口对外反向代理的完整 HTTPS 地址与外部端口（无末尾斜杠，示例占位：https://sub.example.com:8443）
+      # 用于在管理界面拼接可一键复制给 OpenClash / Stash 的完整订阅链接
+      NAS_SUB_BASE_URL: "${NAS_SUB_BASE_URL:-}"
+      # 【可选】订阅下载端每 IP 每分钟限流（默认 60）
+      SUB_RATE_LIMIT: "${SUB_RATE_LIMIT:-60}"
+
+      # 【推荐】配合本机群晖/Nginx 反向代理使用，默认信任 127.0.0.1（如反代位于 Docker 网桥请追加网段，如 127.0.0.1,172.16.0.0/12）
+      TRUSTED_PROXIES: "${TRUSTED_PROXIES:-127.0.0.1}"
+
+      # 真实 mihomo -t 校验资源上限（适配 DS224+ Intel J4125）
+      MIHOMO_VALIDATE_TIMEOUT: "${MIHOMO_VALIDATE_TIMEOUT:-10s}"
+      NAS_VALIDATE_MAX_BYTES: "${NAS_VALIDATE_MAX_BYTES:-2097152}"
+      NAS_VALIDATE_MAX_CONCURRENCY: "${NAS_VALIDATE_MAX_CONCURRENCY:-2}"
+      NAS_VALIDATE_RATE_LIMIT: "${NAS_VALIDATE_RATE_LIMIT:-20}"
+
+    # 最小权限加固：只读根文件系统、丢弃全部 Linux Capabilities、禁止提权
+    # 唯一可写路径为挂载的 /data（持久化发布目录）与内存 tmpfs /tmp（mihomo -t 临时校验目录）
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=64m
+
+    # 轻量资源限制（按 DS224+ 内存情况可酌情调整）
+    mem_limit: 512m
+    pids_limit: 128

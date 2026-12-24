@@ -101,6 +101,7 @@ make vet         # go vet
 - **Docker Compose**：`docker-compose.yml` 编排 PostgreSQL、Go API、nginx 前端三服务。
 - **镜像**：后端使用 `distroless/static` 多阶段构建，可选内置 `mihomo` 二进制
   （`--build-arg MIHOMO_VERSION=v1.19.x`）以启用真实校验。
+- **群晖 NAS 单容器本地模式（无数据库）**：见 [README.nas.zh-CN.md](README.nas.zh-CN.md)、`deploy/nas.Dockerfile` 与 `docker-compose.nas.yml`。
 
 ## API 概览
 

@@ -24,19 +24,37 @@ export function ValidationTab({ onGotoListener }: ValidationTabProps) {
   const { t } = useTranslation();
   const problems = useServerProblems();
 
+  const frontendHint = (
+    <div
+      className="px-3 py-2 rounded-md border text-xs flex items-center gap-2"
+      style={{
+        borderColor: 'var(--border-color)',
+        backgroundColor: 'var(--bg-primary)',
+        color: 'var(--text-secondary)',
+      }}
+    >
+      <Info size={13} className="shrink-0" />
+      <span>{t('server.validation.frontendNotice')}</span>
+    </div>
+  );
+
   if (problems.length === 0) {
     return (
-      <div className="p-6 h-full overflow-y-auto flex flex-col items-center justify-center gap-2 text-center">
-        <CheckCircle2 size={28} style={{ color: 'var(--accent)' }} />
-        <p className="text-sm" style={{ color: 'var(--accent)' }}>
-          {t('server.validation.allClear')}
-        </p>
+      <div className="p-6 h-full overflow-y-auto flex flex-col gap-4">
+        {frontendHint}
+        <div className="flex-1 flex flex-col items-center justify-center gap-2 text-center">
+          <CheckCircle2 size={28} style={{ color: 'var(--accent)' }} />
+          <p className="text-sm" style={{ color: 'var(--accent)' }}>
+            {t('server.validation.allClear')}
+          </p>
+        </div>
       </div>
     );
   }
 
   return (
     <div className="p-4 overflow-y-auto h-full space-y-3">
+      {frontendHint}
       {SEVERITY_ORDER.map((severity) => {
         const group = problems.filter((p) => p.severity === severity);
         if (group.length === 0) return null;

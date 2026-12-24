@@ -1,20 +1,37 @@
+import { motion } from 'motion/react';
+import { LogOut } from 'lucide-react';
+import { useTranslation } from 'react-i18next';
+import * as anim from '../../animation/tokens';
+import { IS_LOCAL_MODE } from '../../config/mode';
+import { logoutLocalSession } from '../../api/mihomo';
 import { CloudBar } from '../cloud/CloudBar';
 import { LanguageSwitcher } from '../common/LanguageSwitcher';
 import { ThemeSwitcher } from '../common/ThemeSwitcher';
 
 // The header's right-hand cluster, shared by every page that has a header:
-// account (sign in / who is signed in), then the two display switchers.
-//
-// It exists because the server editor needs exactly what AppLayout has here —
-// and copying the four nodes into a second header would be how the two copies
-// start drifting apart again. The cluster is presentation only: it reads no
-// route, holds no state, and takes no props, so any header can drop it in.
+// account (sign in / who is signed in, or local-mode logout), then the two display switchers.
 export function HeaderTools() {
+  const { t } = useTranslation();
+
   return (
     <>
-      {/* Sign-in and the account menu. Before the display switchers because
-          they are about the account rather than about how it is shown. */}
-      <CloudBar />
+      {IS_LOCAL_MODE ? (
+        <motion.button
+          type="button"
+          onClick={() => void logoutLocalSession()}
+          className="flex items-center gap-1.5 px-3 py-2 rounded-md text-sm font-medium"
+          style={{ backgroundColor: 'var(--bg-tertiary)', color: 'var(--text-primary)' }}
+          whileHover={{ scale: 1.03, opacity: 0.9 }}
+          whileTap={{ scale: 0.97 }}
+          transition={{ duration: anim.DURATION.fast, ease: anim.EASE_OUT }}
+          title={t('nas.signOutTitle')}
+        >
+          <LogOut size={15} />
+          <span className="hidden sm:inline">{t('auth.signOut')}</span>
+        </motion.button>
+      ) : (
+        <CloudBar />
+      )}
       <div
         className="w-px h-6"
         style={{ backgroundColor: 'var(--border-color)' }}

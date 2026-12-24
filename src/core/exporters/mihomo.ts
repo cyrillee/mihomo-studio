@@ -9,7 +9,7 @@ import type {
   RuleProvider,
 } from '../ir/types';
 import { isMatchRule } from '../ir/rules';
-import { toStringList, PROXY_PROVIDER_FIELDS, unmodelledKeys } from '../ir/factory';
+import { toStringList, PROXY_PROVIDER_FIELDS, RULE_PROVIDER_FIELDS, unmodelledKeys } from '../ir/factory';
 
 // The options block each transport reads, for the transports this app knows.
 // `tcp` is in the map with nothing against it: it names a transport, and that
@@ -80,6 +80,29 @@ function stripEmptyBlocks(value: unknown): unknown {
 // The proxy-provider keys this exporter writes itself. Anything else a provider
 // holds came from someone's imported config and is passed through untouched.
 const PROVIDER_KEYS = new Set(PROXY_PROVIDER_FIELDS);
+const RULE_PROVIDER_KEYS = new Set(RULE_PROVIDER_FIELDS);
+const PROXY_GROUP_KEYS = new Set([
+  'proxies',
+  'use',
+  'url',
+  'interval',
+  'timeout',
+  'tolerance',
+  'lazy',
+  'default-selected',
+  'disable-udp',
+  'filter',
+  'exclude-filter',
+  'strategy',
+  'exclude-type',
+  'expected-status',
+  'max-failed-times',
+  'empty-fallback',
+  'hidden',
+  'icon',
+  'include-all-proxies',
+  'include-all-providers',
+]);
 
 // A block with the keys nobody filled in taken out.
 //
@@ -199,6 +222,18 @@ export class MihomoExporter implements IExporter {
         const v = tun[k];
         if (v && v.length > 0) (config.tun as any)[k] = v;
       }
+      const modelledTunKeys = new Set<string>([
+        'enable',
+        ...tunKeys,
+        ...tunLists,
+        ...uidKeys,
+        ...rangeKeys,
+      ]);
+      for (const [k, v] of Object.entries(tun)) {
+        if (modelledTunKeys.has(k)) continue;
+        if (v === undefined || v === null || v === '') continue;
+        (config.tun as any)[k] = v;
+      }
     }
 
     // Export DNS configuration
@@ -244,7 +279,12 @@ export class MihomoExporter implements IExporter {
     if (ir.profile && Object.values(ir.profile).some((v) => v !== undefined)) {
       config.profile = { ...ir.profile };
     }
-    if (ir.experimental && Object.values(ir.experimental).some((v) => v === true)) {
+    if (
+      ir.experimental &&
+      Object.values(ir.experimental).some(
+        (v) => v !== undefined && v !== null && v !== false && v !== ''
+      )
+    ) {
       config.experimental = { ...ir.experimental };
     }
     const ac = ir.accessControl;
@@ -338,6 +378,12 @@ export class MihomoExporter implements IExporter {
       if (filter.geosite && filter.geosite.length > 0) out.geosite = filter.geosite;
       if (filter.ipcidr && filter.ipcidr.length > 0) out.ipcidr = filter.ipcidr;
       if (filter.domain && filter.domain.length > 0) out.domain = filter.domain;
+      const modelledFilterKeys = new Set(['geoip', 'geoip-code', 'geosite', 'ipcidr', 'domain']);
+      for (const [k, v] of Object.entries(filter)) {
+        if (modelledFilterKeys.has(k)) continue;
+        if (v === undefined || v === null || v === '') continue;
+        out[k] = v;
+      }
       if (Object.keys(out).length > 0) {
         dns['fallback-filter'] = out;
       }
@@ -367,6 +413,20 @@ export class MihomoExporter implements IExporter {
     }
     if (ir.dns['fallback-lazy-query'] !== undefined) {
       dns['fallback-lazy-query'] = ir.dns['fallback-lazy-query'];
+    }
+
+    const modelledDnsKeys = new Set([
+      'enable', 'ipv6', 'enhanced-mode', 'fake-ip-range', 'fake-ip-filter',
+      'default-nameserver', 'nameserver', 'fallback', 'fallback-filter',
+      'nameserver-policy', 'listen', 'prefer-h3', 'cache-algorithm',
+      'fake-ip-range6', 'fake-ip-filter-mode', 'fake-ip-ttl', 'use-hosts',
+      'use-system-hosts', 'respect-rules', 'proxy-server-nameserver',
+      'direct-nameserver', 'direct-nameserver-follow-policy', 'fallback-lazy-query',
+    ]);
+    for (const [k, v] of Object.entries(ir.dns)) {
+      if (modelledDnsKeys.has(k)) continue;
+      if (v === undefined || v === null || v === '') continue;
+      dns[k] = v;
     }
 
     return dns;
@@ -511,6 +571,14 @@ export class MihomoExporter implements IExporter {
       if (group.config['include-all-proxies']) result['include-all-proxies'] = true;
       if (group.config['include-all-providers']) result['include-all-providers'] = true;
 
+      // Preserve any unmodelled advanced group fields (e.g. dialer-proxy,
+      // interface-name, routing-mark, include-all, custom future options).
+      Object.entries(group.config).forEach(([key, value]) => {
+        if (PROXY_GROUP_KEYS.has(key)) return;
+        if (value === undefined || value === null || value === '') return;
+        result[key] = value;
+      });
+
       return result;
     });
   }
@@ -629,6 +697,13 @@ export class MihomoExporter implements IExporter {
       } else if (provider.type === 'inline') {
         out.payload = provider.payload ?? [];
       }
+
+      // Preserve unmodelled advanced rule-provider fields verbatim.
+      Object.entries(provider).forEach(([key, value]) => {
+        if (RULE_PROVIDER_KEYS.has(key)) return;
+        if (value === undefined || value === null || value === '') return;
+        out[key] = value;
+      });
 
       result[name] = out;
     });

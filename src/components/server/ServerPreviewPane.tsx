@@ -7,6 +7,11 @@ import { useServerExporter } from '../../hooks/useServerExporter';
 import { IconSwap } from '../../animation/IconSwap';
 import * as anim from '../../animation/tokens';
 import { Check, Copy } from 'lucide-react';
+import {
+  MihomoValidateButton,
+  MihomoValidationPanel,
+  useMihomoKernelValidation,
+} from '../common/MihomoValidationPanel';
 
 // The right pane: the generated document under a Config Preview header,
 // mirroring the client EditorPane — same Monaco options, same theme pair, same
@@ -16,25 +21,38 @@ export function ServerPreviewPane() {
   const { t } = useTranslation();
   const exported = useServerExporter();
   const resolvedTheme = useUIStore((state) => state.resolvedTheme);
+  const kernelValidation = useMihomoKernelValidation(true);
 
   return (
     <div className="flex flex-col min-w-0 min-h-0 basis-1/2 lg:basis-auto lg:w-1/2 lg:border-l" style={{ borderColor: 'var(--border-color)' }}>
       <div
-        className="flex items-center justify-between p-4 border-b shrink-0"
+        className="flex items-center justify-between gap-2 flex-wrap p-4 border-b shrink-0"
         style={{ borderColor: 'var(--border-color)' }}
       >
         <h2 className="text-lg font-medium" style={{ color: 'var(--text-primary)' }}>
           {t('server.preview.title')}
         </h2>
-        <div className="flex items-center gap-2">
+        <div className="flex items-center gap-2 flex-wrap">
           {exported.error && (
             <span className="text-xs" style={{ color: '#ef4444' }} role="alert">
               {t('server.preview.error')}
             </span>
           )}
+          <MihomoValidateButton
+            version={kernelValidation.version}
+            running={kernelValidation.state.phase === 'running'}
+            disabled={!exported.yaml.trim()}
+            onClick={() => void kernelValidation.run(exported.yaml)}
+          />
           <CopyButton text={exported.yaml} />
         </div>
       </div>
+      <MihomoValidationPanel
+        state={kernelValidation.state}
+        currentConfig={exported.yaml}
+        version={kernelValidation.version}
+        onDismiss={kernelValidation.reset}
+      />
       <div className="flex-1 min-h-0">
         <Editor
           language="yaml"

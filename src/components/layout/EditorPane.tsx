@@ -1,24 +1,22 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { motion } from 'motion/react';
-import { Copy, Download, Check, FileUp, ShieldCheck, Loader2, X } from 'lucide-react';
+import { Copy, Download, Check, FileUp, UploadCloud } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import Editor from '@monaco-editor/react';
 import { IconSwap } from '../../animation/IconSwap';
 import { Select } from '../common/Select';
 import * as anim from '../../animation/tokens';
+import { IS_LOCAL_MODE } from '../../config/mode';
+import { fetchLocalSubStatus } from '../../api/localSub';
 import { useExporter, useCopyConfig, useDownloadConfig } from '../../hooks/useExporter';
 import { useUIStore } from '../../store/uiStore';
 import { YAMLImportModal } from '../modules/YAMLImportModal';
-import { validateWithMihomo, formatDurationSeconds } from '../../api/mihomo';
-import type { ValidateOutcome } from '../../api/mihomo';
-
-// One real-binary validation run and what the UI should show for it. The
-// state lives here rather than in a store: it is per-pane ephemera with no
-// reason to outlive the component, let alone persist.
-type ValidateState =
-  | { phase: 'idle' }
-  | { phase: 'running' }
-  | { phase: 'done'; outcome: ValidateOutcome };
+import { LocalPublishModal } from '../common/LocalPublishModal';
+import {
+  MihomoValidateButton,
+  MihomoValidationPanel,
+  useMihomoKernelValidation,
+} from '../common/MihomoValidationPanel';
 
 export function EditorPane() {
   const { t } = useTranslation();
@@ -33,7 +31,20 @@ export function EditorPane() {
 
   const [copied, setCopied] = useState(false);
   const [isYAMLImportModalOpen, setIsYAMLImportModalOpen] = useState(false);
-  const [validate, setValidate] = useState<ValidateState>({ phase: 'idle' });
+  const [isPublishModalOpen, setIsPublishModalOpen] = useState(false);
+  const [subActive, setSubActive] = useState(false);
+  const kernelValidation = useMihomoKernelValidation(exportFormat === 'mihomo');
+
+  useEffect(() => {
+    if (!IS_LOCAL_MODE) return;
+    let cancelled = false;
+    void fetchLocalSubStatus().then((st) => {
+      if (!cancelled && st) setSubActive(st.active);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   const handleCopy = async () => {
     const success = await copyConfig();
@@ -51,69 +62,9 @@ export function EditorPane() {
   // Only meaningful for the mihomo format — a Sing-Box document is not
   // something mihomo can parse, and pretending otherwise would produce a
   // verdict about nothing.
-  const handleValidate = async () => {
-    if (exportFormat !== 'mihomo' || validate.phase === 'running') return;
-    setValidate({ phase: 'running' });
-    const outcome = await validateWithMihomo(output);
-    setValidate({ phase: 'done', outcome });
-  };
-
-  const validateBadge = () => {
-    if (validate.phase === 'idle') return null;
-    if (validate.phase === 'running') {
-      return (
-        <span className="flex items-center gap-1 text-xs" style={{ color: 'var(--text-secondary)' }}>
-          <Loader2 size={12} className="animate-spin" />
-          {t('editor.validate.running')}
-        </span>
-      );
-    }
-    const { outcome } = validate;
-    if (outcome.kind === 'unavailable') {
-      return (
-        <span className="text-xs" style={{ color: 'var(--text-secondary)' }} title={outcome.reason}>
-          {t('editor.validate.unavailable')}
-        </span>
-      );
-    }
-    if (outcome.kind === 'error') {
-      return (
-        <span className="text-xs" style={{ color: '#f59e0b' }}>
-          {t('editor.validate.error', { message: outcome.message })}
-        </span>
-      );
-    }
-    // Invalid configs surface the structured diagnostics (capped) in the
-    // tooltip — never the raw stderr, which can run to tens of kilobytes and
-    // makes the browser tooltip unusable.
-    const diagnostics = outcome.result.diagnostics;
-    const shownDiagnostics = diagnostics.slice(0, 5).map((diagnostic) =>
-      [diagnostic.section, diagnostic.line ? `L${diagnostic.line}` : null, diagnostic.message]
-        .filter(Boolean)
-        .join(' '),
-    );
-    const hiddenCount = diagnostics.length - shownDiagnostics.length;
-    const invalidTitle =
-      shownDiagnostics.length > 0
-        ? [...shownDiagnostics, ...(hiddenCount > 0 ? [t('editor.validate.invalidMore', { count: hiddenCount })] : [])].join('\n')
-        : outcome.result.stderr.slice(0, 300);
-    return outcome.result.valid ? (
-      <span
-        className="flex items-center gap-1 text-xs"
-        style={{ color: '#16a34a' }}
-        title={t('editor.validate.validTitle')}
-      >
-        <ShieldCheck size={12} />
-        {t('editor.validate.valid', { s: formatDurationSeconds(outcome.result.durationMs) })}
-      </span>
-    ) : (
-      <span className="flex items-center gap-1 text-xs" style={{ color: '#ef4444' }} title={invalidTitle}>
-        <X size={12} />
-        {t('editor.validate.invalid', {
-          count: diagnostics.length || 1,
-        })}
-      </span>
-    );
+  const handleValidate = () => {
+    if (exportFormat !== 'mihomo') return;
+    void kernelValidation.run(output);
   };
 
   return (
@@ -131,7 +82,7 @@ export function EditorPane() {
             value={exportFormat}
             onChange={(v) => {
               setExportFormat(v);
-              setValidate({ phase: 'idle' });
+              kernelValidation.reset();
             }}
             className="px-3 py-1.5 rounded-md border text-sm"
             aria-label={t('editor.format')}
@@ -142,12 +93,18 @@ export function EditorPane() {
           />
         </div>
         <div className="flex items-center gap-2 flex-wrap">
-          {validateBadge()}
           {exportFormat === 'mihomo' && (
-            <motion.button
+            <MihomoValidateButton
+              version={kernelValidation.version}
+              running={kernelValidation.state.phase === 'running'}
               onClick={handleValidate}
-              disabled={validate.phase === 'running'}
-              className="flex items-center gap-2 px-3 py-1.5 rounded text-sm font-medium disabled:opacity-50"
+            />
+          )}
+          {IS_LOCAL_MODE && exportFormat === 'mihomo' && (
+            <motion.button
+              type="button"
+              onClick={() => setIsPublishModalOpen(true)}
+              className="flex items-center gap-2 px-3 py-1.5 rounded text-sm font-medium"
               style={{
                 backgroundColor: 'var(--bg-tertiary)',
                 color: 'var(--text-primary)',
@@ -155,10 +112,17 @@ export function EditorPane() {
               whileHover={{ scale: 1.04, opacity: 0.9 }}
               whileTap={{ scale: 0.96 }}
               transition={{ duration: anim.DURATION.fast, ease: anim.EASE_OUT }}
-              title={t('editor.validate.title')}
+              title={t('nas.publish.buttonTitle')}
             >
-              <ShieldCheck size={16} />
-              {t('editor.validate.button')}
+              <UploadCloud size={16} />
+              <span>{t('nas.publish.button')}</span>
+              {subActive && (
+                <span
+                  className="w-2 h-2 rounded-full shrink-0"
+                  style={{ backgroundColor: '#16a34a' }}
+                  aria-hidden="true"
+                />
+              )}
             </motion.button>
           )}
           <motion.button
@@ -207,6 +171,16 @@ export function EditorPane() {
         </div>
       </div>
 
+      {/* Real Mihomo kernel validation outcome panel (distinct from frontend checks) */}
+      {exportFormat === 'mihomo' && (
+        <MihomoValidationPanel
+          state={kernelValidation.state}
+          currentConfig={output}
+          version={kernelValidation.version}
+          onDismiss={kernelValidation.reset}
+        />
+      )}
+
       {/* Monaco */}
       <div className="flex-1 overflow-hidden">
         <Editor
@@ -231,6 +205,16 @@ export function EditorPane() {
         isOpen={isYAMLImportModalOpen}
         onClose={() => setIsYAMLImportModalOpen(false)}
       />
+
+      {IS_LOCAL_MODE && (
+        <LocalPublishModal
+          isOpen={isPublishModalOpen}
+          onClose={() => setIsPublishModalOpen(false)}
+          currentConfig={output}
+          kernelVersion={kernelValidation.version}
+          onStatusChange={(st) => setSubActive(Boolean(st?.active))}
+        />
+      )}
     </div>
   );
 }

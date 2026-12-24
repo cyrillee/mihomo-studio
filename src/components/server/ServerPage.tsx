@@ -18,6 +18,7 @@ import { useTranslation } from 'react-i18next';
 import * as anim from '../../animation/tokens';
 import { useWheelTabSwitcher } from '../../hooks/useWheelTabSwitcher';
 import { HeaderTools } from '../layout/HeaderTools';
+import { IS_LOCAL_MODE } from '../../config/mode';
 import { useServerCloudStore } from '../../store/serverCloudStore';
 import { yamlFilename } from '../common/download';
 import { useServerStore } from '../../store/serverStore';
@@ -120,7 +121,9 @@ export function ServerPage() {
   // The header names the document, the same way the client editor's does:
   // a saved config shows its name and can be renamed in place; an unsaved one
   // is named by the dialog that first saves it.
-  const name = currentId !== null && currentName ? currentName : t('server.newConfigName');
+  const name = !IS_LOCAL_MODE && currentId !== null && currentName
+    ? currentName
+    : t('server.newConfigName');
 
   return (
     <div className="h-screen flex flex-col" style={{ backgroundColor: 'var(--bg-secondary)' }}>
@@ -168,7 +171,7 @@ export function ServerPage() {
               {/* Appears the moment the document diverges from what is saved —
                   the same receipt dot as the client editor's header. */}
               <AnimatePresence>
-                {dirty && (
+                {!IS_LOCAL_MODE && dirty && (
                   <motion.span
                     className="w-2 h-2 rounded-full shrink-0"
                     style={{ backgroundColor: '#d97706' }}
@@ -184,7 +187,7 @@ export function ServerPage() {
 
               {/* Only for a config that exists in the account; a document that
                   has never been saved is named by the dialog that saves it. */}
-              {currentId !== null && (
+              {!IS_LOCAL_MODE && currentId !== null && (
                 <motion.button
                   type="button"
                   onClick={() => setDetailsOpen(true)}
@@ -221,7 +224,7 @@ export function ServerPage() {
               lives over in the client editor. Labels drop below sm: the icons
               carry the meaning once the header runs out of room. */}
           <div className="flex items-center gap-2 shrink-0 ml-auto sm:ml-2">
-            <ServerSaveButton />
+            {!IS_LOCAL_MODE && <ServerSaveButton />}
             <motion.button
               type="button"
               disabled={blocked}
@@ -322,7 +325,9 @@ export function ServerPage() {
         <ListenerEditorPanel listener={editing} onClose={() => setEditingId(null)} />
       )}
 
-      <ServerConfigDetailsDialog isOpen={detailsOpen} onClose={() => setDetailsOpen(false)} />
+      {!IS_LOCAL_MODE && (
+        <ServerConfigDetailsDialog isOpen={detailsOpen} onClose={() => setDetailsOpen(false)} />
+      )}
     </div>
   );
 }

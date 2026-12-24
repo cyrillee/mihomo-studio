@@ -1,14 +1,14 @@
 import { describe, expect, it, vi, afterEach } from 'vitest';
-import { validateWithMihomo, formatDurationSeconds } from '../mihomo';
+import { validateWithMihomo, formatDurationSeconds, formatMihomoVersion } from '../mihomo';
 
 afterEach(() => {
   vi.unstubAllGlobals();
 });
 
-function mockFetch(body: unknown, ok = true) {
+function mockFetch(body: unknown, ok = true, status = ok ? 200 : 500) {
   vi.stubGlobal(
     'fetch',
-    vi.fn(async () => ({ ok, status: ok ? 200 : 500, json: async () => body }) as Response),
+    vi.fn(async () => ({ ok, status, json: async () => body }) as Response),
   );
 }
 
@@ -32,6 +32,20 @@ describe('validateWithMihomo', () => {
     if (outcome.kind !== 'ok') return;
     expect(outcome.result.diagnostics).toEqual(diagnostics);
   });
+
+  it('maps 401 unauthorized and 429 rate_limited cleanly', async () => {
+    mockFetch({ error: { code: 'unauthorized', message: 'authentication required' } }, false, 401);
+    expect(await validateWithMihomo('mode: rule')).toEqual({
+      kind: 'error',
+      message: 'sign-in required',
+    });
+
+    mockFetch({ error: { code: 'rate_limited', message: 'validator is busy' } }, false, 429);
+    expect(await validateWithMihomo('mode: rule')).toEqual({
+      kind: 'error',
+      message: 'validator is busy',
+    });
+  });
 });
 
 describe('formatDurationSeconds', () => {
@@ -40,5 +54,12 @@ describe('formatDurationSeconds', () => {
     expect(formatDurationSeconds(1249)).toBe('1.2');
     expect(formatDurationSeconds(40)).toBe('0.0');
     expect(formatDurationSeconds(100)).toBe('0.1');
+  });
+});
+
+describe('formatMihomoVersion', () => {
+  it('extracts concise semver tag from full mihomo -v banner', () => {
+    expect(formatMihomoVersion('Mihomo Meta v1.19.35 linux amd64 with go1.24.0')).toBe('v1.19.35');
+    expect(formatMihomoVersion('custom-build')).toBe('custom-build');
   });
 });

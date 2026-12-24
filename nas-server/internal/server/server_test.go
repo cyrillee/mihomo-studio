@@ -1,0 +1,541 @@
+package server
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"io"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"mihomo-studio-nas/internal/auth"
+	"mihomo-studio-nas/internal/config"
+	"mihomo-studio-nas/internal/mihomo"
+	"mihomo-studio-nas/internal/substore"
+)
+
+type fakeRunner struct {
+	mu          sync.Mutex
+	version     string
+	result      mihomo.Result
+	err         error
+	lastConfig  []byte
+	validateFn  func([]byte) (mihomo.Result, error)
+}
+
+func (f *fakeRunner) Validate(_ context.Context, cfg []byte) (mihomo.Result, error) {
+	f.mu.Lock()
+	f.lastConfig = append([]byte(nil), cfg...)
+	fn := f.validateFn
+	res, err := f.result, f.err
+	f.mu.Unlock()
+	if fn != nil {
+		return fn(cfg)
+	}
+	return res, err
+}
+
+func (f *fakeRunner) LastConfig() string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return string(f.lastConfig)
+}
+
+func (f *fakeRunner) Version(context.Context) (string, error) {
+	if f.err != nil {
+		return "", f.err
+	}
+	return f.version, nil
+}
+
+type testRig struct {
+	admin   http.Handler
+	sub     http.Handler
+	store   *substore.Store
+	cfg     *config.Config
+	dataDir string
+	logBuf  *bytes.Buffer
+	logger  *slog.Logger
+}
+
+func newTestRig(t *testing.T, runner mihomo.Runner, username string, baseURL string) *testRig {
+	t.Helper()
+	staticDir := t.TempDir()
+	dataDir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(staticDir, "assets"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(staticDir, "index.html"), []byte("<!doctype html><html><body>Mihomo Studio</body></html>"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(staticDir, "assets", "app.js"), []byte("console.log('ok');"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := &config.Config{
+		Port:                   "8080",
+		SubPort:                "8081",
+		AuthUsername:           username,
+		AuthPassword:           "nas-secret-password-999",
+		SessionSecret:          []byte("0123456789abcdef0123456789abcdef"),
+		SessionTTL:             time.Hour,
+		CookieSecure:           "auto",
+		StaticDir:              staticDir,
+		DataDir:                dataDir,
+		SubBaseURL:             baseURL,
+		MihomoValidateTimeout:  5 * time.Second,
+		ValidateMaxBytes:       4096,
+		ValidateMaxConcurrency: 2,
+		ValidateRatePerMin:     60,
+		LoginRatePerMin:        10,
+		SubRatePerMin:          60,
+		LogLevel:               slog.LevelInfo,
+	}
+
+	store, err := substore.Open(dataDir, baseURL)
+	if err != nil {
+		t.Fatalf("substore.Open: %v", err)
+	}
+
+	var logBuf bytes.Buffer
+	logger := slog.New(slog.NewJSONHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelInfo}))
+	return &testRig{
+		admin:   New(cfg, runner, store, logger),
+		sub:     NewSubscription(cfg, store, logger),
+		store:   store,
+		cfg:     cfg,
+		dataDir: dataDir,
+		logBuf:  &logBuf,
+		logger:  logger,
+	}
+}
+
+func loginCookie(t *testing.T, h http.Handler, username, password string) *http.Cookie {
+	t.Helper()
+	body, _ := json.Marshal(map[string]string{
+		"username": username,
+		"password": password,
+		"next":     "/client-config-editor",
+	})
+	req := httptest.NewRequest(http.MethodPost, "http://nas.local:8080/api/v1/local-auth/login", bytes.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Origin", "http://nas.local:8080")
+	req.RemoteAddr = "192.168.1.50:54321"
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("login failed: status=%d body=%s", w.Code, w.Body.String())
+	}
+	for _, c := range w.Result().Cookies() {
+		if c.Name == auth.CookieName {
+			return c
+		}
+	}
+	t.Fatal("login response missing session cookie")
+	return nil
+}
+
+func TestAuthProtectsPagesAssetsAndAPI(t *testing.T) {
+	rig := newTestRig(t, &fakeRunner{
+		version: "Mihomo Meta v1.19.35 linux amd64",
+		result:  mihomo.Result{Valid: true, ExitCode: 0, Diagnostics: []mihomo.Diagnostic{}},
+	}, "", "https://sub.example.test:8443")
+	h := rig.admin
+
+	// 1. /healthz works without auth
+	req := httptest.NewRequest(http.MethodGet, "http://nas.local:8080/healthz", nil)
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("/healthz status = %d, want 200", w.Code)
+	}
+
+	// 2. Unauthenticated page redirects to /login
+	req = httptest.NewRequest(http.MethodGet, "http://nas.local:8080/client-config-editor", nil)
+	w = httptest.NewRecorder()
+	h.ServeHTTP(w, req)
+	if w.Code != http.StatusFound || !strings.HasPrefix(w.Header().Get("Location"), "/login") {
+		t.Fatalf("unauth page status=%d loc=%q, want 302 /login", w.Code, w.Header().Get("Location"))
+	}
+
+	// 3. Unauthenticated asset returns 401
+	req = httptest.NewRequest(http.MethodGet, "http://nas.local:8080/assets/app.js", nil)
+	w = httptest.NewRecorder()
+	h.ServeHTTP(w, req)
+	if w.Code != http.StatusUnauthorized {
+		t.Fatalf("unauth asset status=%d, want 401", w.Code)
+	}
+
+	// 4. Unauthenticated admin & subscription-management APIs all return 401
+	for _, tc := range []struct{ method, path string }{
+		{http.MethodGet, "/api/v1/mihomo/version"},
+		{http.MethodPost, "/api/v1/mihomo/validate"},
+		{http.MethodGet, "/api/v1/geosite"},
+		{http.MethodGet, "/api/v1/local-sub"},
+		{http.MethodGet, "/api/v1/local-sub/content"},
+		{http.MethodPost, "/api/v1/local-sub/publish"},
+		{http.MethodPost, "/api/v1/local-sub/rotate"},
+		{http.MethodPost, "/api/v1/local-sub/revoke"},
+	} {
+		req = httptest.NewRequest(tc.method, "http://nas.local:8080"+tc.path, nil)
+		w = httptest.NewRecorder()
+		h.ServeHTTP(w, req)
+		if w.Code != http.StatusUnauthorized {
+			t.Fatalf("unauth %s %s status=%d, want 401", tc.method, tc.path, w.Code)
+		}
+	}
+
+	// 5. Wrong password rejected
+	badLogin := httptest.NewRequest(http.MethodPost, "http://nas.local:8080/api/v1/local-auth/login", strings.NewReader(`{"password":"wrong"}`))
+	badLogin.Header.Set("Content-Type", "application/json")
+	badLogin.RemoteAddr = "192.168.1.60:1234"
+	w = httptest.NewRecorder()
+	h.ServeHTTP(w, badLogin)
+	if w.Code != http.StatusUnauthorized {
+		t.Fatalf("wrong password status=%d, want 401", w.Code)
+	}
+
+	// 6. Valid login grants access to SPA, assets, geosite, version, and validate
+	cookie := loginCookie(t, h, "", "nas-secret-password-999")
+	if !cookie.HttpOnly {
+		t.Fatal("session cookie must be HttpOnly")
+	}
+
+	req = httptest.NewRequest(http.MethodGet, "http://nas.local:8080/client-config-editor", nil)
+	req.AddCookie(cookie)
+	w = httptest.NewRecorder()
+	h.ServeHTTP(w, req)
+	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), "Mihomo Studio") {
+		t.Fatalf("auth SPA fallback failed: status=%d body=%s", w.Code, w.Body.String())
+	}
+
+	req = httptest.NewRequest(http.MethodGet, "http://nas.local:8080/api/v1/geosite", nil)
+	req.AddCookie(cookie)
+	w = httptest.NewRecorder()
+	h.ServeHTTP(w, req)
+	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"category-ads-all"`) {
+		t.Fatalf("geosite endpoint failed: status=%d", w.Code)
+	}
+
+	req = httptest.NewRequest(http.MethodGet, "http://nas.local:8080/api/v1/mihomo/version", nil)
+	req.AddCookie(cookie)
+	w = httptest.NewRecorder()
+	h.ServeHTTP(w, req)
+	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), "v1.19.35") {
+		t.Fatalf("version endpoint failed: status=%d body=%s", w.Code, w.Body.String())
+	}
+
+	// 7. Cross-origin POST rejected with 403 across validate, publish, rotate, revoke
+	for _, p := range []string{
+		"/api/v1/mihomo/validate",
+		"/api/v1/local-sub/publish",
+		"/api/v1/local-sub/rotate",
+		"/api/v1/local-sub/revoke",
+	} {
+		csrfReq := httptest.NewRequest(http.MethodPost, "http://nas.local:8080"+p, strings.NewReader(`{"config":"mode: rule\n"}`))
+		csrfReq.AddCookie(cookie)
+		csrfReq.Header.Set("Content-Type", "application/json")
+		csrfReq.Header.Set("Origin", "https://evil.example")
+		w = httptest.NewRecorder()
+		h.ServeHTTP(w, csrfReq)
+		if w.Code != http.StatusForbidden {
+			t.Fatalf("cross-origin %s status=%d, want 403", p, w.Code)
+		}
+	}
+
+	// 8. Oversized payload returns 413
+	bigPayload := `{"config":"` + strings.Repeat("a", 5000) + `"}`
+	bigReq := httptest.NewRequest(http.MethodPost, "http://nas.local:8080/api/v1/mihomo/validate", strings.NewReader(bigPayload))
+	bigReq.AddCookie(cookie)
+	bigReq.Header.Set("Content-Type", "application/json")
+	bigReq.Header.Set("Origin", "http://nas.local:8080")
+	w = httptest.NewRecorder()
+	h.ServeHTTP(w, bigReq)
+	if w.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("oversized validate status=%d, want 413", w.Code)
+	}
+
+	// 9. Logout clears cookie
+	outReq := httptest.NewRequest(http.MethodPost, "http://nas.local:8080/api/v1/local-auth/logout", nil)
+	outReq.AddCookie(cookie)
+	outReq.Header.Set("Origin", "http://nas.local:8080")
+	w = httptest.NewRecorder()
+	h.ServeHTTP(w, outReq)
+	if w.Code != http.StatusOK {
+		t.Fatalf("logout status=%d, want 200", w.Code)
+	}
+	cleared := false
+	for _, c := range w.Result().Cookies() {
+		if c.Name == auth.CookieName && c.MaxAge < 0 {
+			cleared = true
+		}
+	}
+	if !cleared {
+		t.Fatal("expected logout to clear session cookie")
+	}
+
+	// 10. Logs must never contain the NAS password
+	if strings.Contains(rig.logBuf.String(), "nas-secret-password-999") {
+		t.Fatalf("logs leaked admin password:\n%s", rig.logBuf.String())
+	}
+	_ = io.Discard
+}
+
+func TestSubscriptionPublishValidationPreservationIsolationAndLogs(t *testing.T) {
+	runner := &fakeRunner{
+		version: "Mihomo Meta v1.19.35 linux amd64",
+		validateFn: func(cfg []byte) (mihomo.Result, error) {
+			if strings.Contains(string(cfg), "mode: invalid") {
+				return mihomo.Result{
+					Valid:    false,
+					ExitCode: 1,
+					Stdout:   "level=error msg=\"invalid mode\"",
+					Diagnostics: []mihomo.Diagnostic{
+						{Line: 1, Severity: "error", Message: "invalid mode"},
+					},
+				}, nil
+			}
+			return mihomo.Result{Valid: true, ExitCode: 0, Diagnostics: []mihomo.Diagnostic{}}, nil
+		},
+	}
+
+	rig := newTestRig(t, runner, "", "https://sub.example.test:8443")
+	cookie := loginCookie(t, rig.admin, "", "nas-secret-password-999")
+
+	// 1. Publish valid YAML v1 -> exact bytes validated & persisted, stable URL returned
+	yamlV1 := "mode: rule\nproxy-providers:\n  sub1:\n    type: http\n    url: https://provider.example.test/?token=YAML_SUB_SECRET_V1\n"
+	pubBody, _ := json.Marshal(map[string]string{"config": yamlV1})
+	req := httptest.NewRequest(http.MethodPost, "http://nas.local:8080/api/v1/local-sub/publish", bytes.NewReader(pubBody))
+	req.AddCookie(cookie)
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Origin", "http://nas.local:8080")
+	w := httptest.NewRecorder()
+	rig.admin.ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("publish v1 status=%d body=%s", w.Code, w.Body.String())
+	}
+	if runner.LastConfig() != yamlV1 {
+		t.Fatalf("server did not validate exact submitted YAML")
+	}
+
+	var pubResp struct {
+		Published    bool            `json:"published"`
+		Subscription substore.Status `json:"subscription"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &pubResp); err != nil {
+		t.Fatalf("decode publish response: %v", err)
+	}
+	if !pubResp.Published || !pubResp.Subscription.Active {
+		t.Fatalf("unexpected publish response: %+v", pubResp)
+	}
+	if !strings.HasPrefix(pubResp.Subscription.URL, "https://sub.example.test:8443/sub/") {
+		t.Fatalf("unexpected subscription URL: %q", pubResp.Subscription.URL)
+	}
+	tok1 := strings.TrimPrefix(pubResp.Subscription.Path, "/sub/")
+
+	// 2. Download via isolated subscription listener WITHOUT admin cookie -> 200 exact bytes
+	dlReq := httptest.NewRequest(http.MethodGet, "http://sub.local:8081/sub/"+tok1, nil)
+	dlReq.RemoteAddr = "10.0.0.5:12345"
+	w = httptest.NewRecorder()
+	rig.sub.ServeHTTP(w, dlReq)
+	if w.Code != http.StatusOK {
+		t.Fatalf("download with valid token status=%d body=%s", w.Code, w.Body.String())
+	}
+	if w.Body.String() != yamlV1 {
+		t.Fatalf("downloaded YAML mismatch: got %q want %q", w.Body.String(), yamlV1)
+	}
+	if !strings.Contains(w.Header().Get("Content-Type"), "yaml") {
+		t.Fatalf("unexpected Content-Type: %q", w.Header().Get("Content-Type"))
+	}
+
+	// 2b. Second-browser authenticated admin load via GET /api/v1/local-sub/content (no subscription token required)
+	contentReq := httptest.NewRequest(http.MethodGet, "http://nas.local:8080/api/v1/local-sub/content", nil)
+	contentReq.AddCookie(cookie)
+	w = httptest.NewRecorder()
+	rig.admin.ServeHTTP(w, contentReq)
+	if w.Code != http.StatusOK {
+		t.Fatalf("admin load published content status=%d body=%s", w.Code, w.Body.String())
+	}
+	var loaded substore.PublishedContent
+	if err := json.Unmarshal(w.Body.Bytes(), &loaded); err != nil {
+		t.Fatalf("decode published content: %v", err)
+	}
+	if loaded.Config != yamlV1 || loaded.Revision != 1 {
+		t.Fatalf("loaded published content mismatch: %+v", loaded)
+	}
+
+	// 3. Publish INVALID YAML -> 422 with preservedPrevious=true; old published YAML stays untouched!
+	badYAML := "mode: invalid\nsecret: BAD_YAML_SECRET_999\n"
+	badBody, _ := json.Marshal(map[string]string{"config": badYAML})
+	req = httptest.NewRequest(http.MethodPost, "http://nas.local:8080/api/v1/local-sub/publish", bytes.NewReader(badBody))
+	req.AddCookie(cookie)
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Origin", "http://nas.local:8080")
+	w = httptest.NewRecorder()
+	rig.admin.ServeHTTP(w, req)
+	if w.Code != http.StatusUnprocessableEntity {
+		t.Fatalf("invalid publish status=%d body=%s, want 422", w.Code, w.Body.String())
+	}
+	if !strings.Contains(w.Body.String(), `"preservedPrevious":true`) {
+		t.Fatalf("expected preservedPrevious=true in response: %s", w.Body.String())
+	}
+
+	// Verify download still returns exact yamlV1
+	dlReq = httptest.NewRequest(http.MethodGet, "http://sub.local:8081/sub/"+tok1, nil)
+	w = httptest.NewRecorder()
+	rig.sub.ServeHTTP(w, dlReq)
+	if w.Code != http.StatusOK || w.Body.String() != yamlV1 {
+		t.Fatalf("old published YAML was not preserved after invalid publish: status=%d body=%q", w.Code, w.Body.String())
+	}
+
+	// 4. Re-publish valid YAML v2 -> stable URL/token preserved, download returns v2
+	yamlV2 := "mode: global\nproxies: []\n"
+	pubBody2, _ := json.Marshal(map[string]string{"config": yamlV2})
+	req = httptest.NewRequest(http.MethodPost, "http://nas.local:8080/api/v1/local-sub/publish", bytes.NewReader(pubBody2))
+	req.AddCookie(cookie)
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Origin", "http://nas.local:8080")
+	w = httptest.NewRecorder()
+	rig.admin.ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("publish v2 status=%d body=%s", w.Code, w.Body.String())
+	}
+	var pubResp2 struct {
+		Subscription substore.Status `json:"subscription"`
+	}
+	_ = json.Unmarshal(w.Body.Bytes(), &pubResp2)
+	if pubResp2.Subscription.URL != pubResp.Subscription.URL {
+		t.Fatalf("URL changed across re-publish: %q vs %q", pubResp2.Subscription.URL, pubResp.Subscription.URL)
+	}
+
+	// 5. Simulate restart: fresh substore + fresh subscription handler on the same dataDir
+	restartedStore, err := substore.Open(rig.dataDir, rig.cfg.SubBaseURL)
+	if err != nil {
+		t.Fatalf("reopen store: %v", err)
+	}
+	restartedSub := NewSubscription(rig.cfg, restartedStore, rig.logger)
+	dlReq = httptest.NewRequest(http.MethodGet, "http://sub.local:8081/sub/"+tok1, nil)
+	w = httptest.NewRecorder()
+	restartedSub.ServeHTTP(w, dlReq)
+	if w.Code != http.StatusOK || w.Body.String() != yamlV2 {
+		t.Fatalf("download after restart failed: status=%d body=%q", w.Code, w.Body.String())
+	}
+
+	// 6. Missing / wrong / extra-segment tokens rejected with 404
+	for _, p := range []string{"/sub", "/sub/", "/sub/wrong-token-123", "/sub/" + tok1 + "/extra"} {
+		r := httptest.NewRequest(http.MethodGet, "http://sub.local:8081"+p, nil)
+		w = httptest.NewRecorder()
+		rig.sub.ServeHTTP(w, r)
+		if w.Code != http.StatusNotFound {
+			t.Fatalf("subscription listener %s status=%d, want 404", p, w.Code)
+		}
+	}
+
+	// 7. Subscription listener MUST reject all admin UI & admin API paths
+	for _, tc := range []struct{ method, path string }{
+		{http.MethodGet, "/"},
+		{http.MethodGet, "/login"},
+		{http.MethodGet, "/client-config-editor"},
+		{http.MethodGet, "/assets/app.js"},
+		{http.MethodGet, "/healthz"},
+		{http.MethodGet, "/api/v1/local-sub"},
+		{http.MethodGet, "/api/v1/local-sub/content"},
+		{http.MethodPost, "/api/v1/local-sub/publish"},
+		{http.MethodPost, "/api/v1/local-sub/rotate"},
+		{http.MethodPost, "/api/v1/local-sub/revoke"},
+		{http.MethodGet, "/api/v1/mihomo/version"},
+		{http.MethodPost, "/api/v1/mihomo/validate"},
+		{http.MethodPost, "/api/v1/local-auth/login"},
+	} {
+		r := httptest.NewRequest(tc.method, "http://sub.local:8081"+tc.path, nil)
+		r.AddCookie(cookie) // even with a valid admin cookie, subscription port must never expose admin routes!
+		w = httptest.NewRecorder()
+		rig.sub.ServeHTTP(w, r)
+		if w.Code != http.StatusNotFound {
+			t.Fatalf("subscription port leaked admin path %s %s: status=%d, want 404", tc.method, tc.path, w.Code)
+		}
+	}
+
+	// 8. Rotate token -> old token rejected, new token works
+	rotReq := httptest.NewRequest(http.MethodPost, "http://nas.local:8080/api/v1/local-sub/rotate", nil)
+	rotReq.AddCookie(cookie)
+	rotReq.Header.Set("Origin", "http://nas.local:8080")
+	w = httptest.NewRecorder()
+	rig.admin.ServeHTTP(w, rotReq)
+	if w.Code != http.StatusOK {
+		t.Fatalf("rotate status=%d body=%s", w.Code, w.Body.String())
+	}
+	var rotStatus substore.Status
+	_ = json.Unmarshal(w.Body.Bytes(), &rotStatus)
+	tok2 := strings.TrimPrefix(rotStatus.Path, "/sub/")
+	if tok2 == "" || tok2 == tok1 {
+		t.Fatalf("rotate did not mint a distinct token")
+	}
+
+	// Old token rejected immediately
+	w = httptest.NewRecorder()
+	rig.sub.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "http://sub.local:8081/sub/"+tok1, nil))
+	if w.Code != http.StatusNotFound {
+		t.Fatalf("old token after rotate status=%d, want 404", w.Code)
+	}
+	// New token works
+	w = httptest.NewRecorder()
+	rig.sub.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "http://sub.local:8081/sub/"+tok2, nil))
+	if w.Code != http.StatusOK || w.Body.String() != yamlV2 {
+		t.Fatalf("new token after rotate failed: status=%d", w.Code)
+	}
+
+	// 9. Revoke token -> active token immediately rejected
+	revReq := httptest.NewRequest(http.MethodPost, "http://nas.local:8080/api/v1/local-sub/revoke", nil)
+	revReq.AddCookie(cookie)
+	revReq.Header.Set("Origin", "http://nas.local:8080")
+	w = httptest.NewRecorder()
+	rig.admin.ServeHTTP(w, revReq)
+	if w.Code != http.StatusOK {
+		t.Fatalf("revoke status=%d body=%s", w.Code, w.Body.String())
+	}
+	w = httptest.NewRecorder()
+	rig.sub.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "http://sub.local:8081/sub/"+tok2, nil))
+	if w.Code != http.StatusNotFound {
+		t.Fatalf("revoked token status=%d, want 404", w.Code)
+	}
+
+	// 10. Logs MUST NEVER contain admin password, subscription tokens, or YAML secrets
+	logs := rig.logBuf.String()
+	for _, secret := range []string{
+		"nas-secret-password-999",
+		tok1,
+		tok2,
+		"YAML_SUB_SECRET_V1",
+		"BAD_YAML_SECRET_999",
+	} {
+		if strings.Contains(logs, secret) {
+			t.Fatalf("logs leaked secret %q:\n%s", secret, logs)
+		}
+	}
+	if !strings.Contains(logs, "/sub/<redacted>") {
+		t.Fatalf("expected redacted /sub/<redacted> path in subscription access logs:\n%s", logs)
+	}
+}
+
+func TestSafeNextPathPreventsOpenRedirect(t *testing.T) {
+	cases := map[string]string{
+		"":                      "/",
+		"https://evil.example":  "/",
+		"//evil.example/path":   "/",
+		"/login":                "/",
+		"/client-config-editor": "/client-config-editor",
+	}
+	for in, want := range cases {
+		if got := auth.SafeNextPath(in); got != want {
+			t.Errorf("SafeNextPath(%q) = %q, want %q", in, got, want)
+		}
+	}
+}

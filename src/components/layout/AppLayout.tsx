@@ -10,6 +10,7 @@ import * as anim from '../../animation/tokens';
 import { SaveButton } from '../cloud/SaveButton';
 import { ConfigDetailsDialog } from '../cloud/ConfigDetailsDialog';
 import { useCloudStore } from '../../store/cloudStore';
+import { IS_LOCAL_MODE } from '../../config/mode';
 
 export function AppLayout() {
   const { t } = useTranslation();
@@ -22,15 +23,19 @@ export function AppLayout() {
   // The header names the document rather than the app, because a tab per config
   // is the point of this layout: the title bar and the browser tab are how you
   // tell three open editors apart.
-  const name = currentId !== null && currentName ? currentName : t('editor.newConfigName');
+  const name = !IS_LOCAL_MODE && currentId !== null && currentName
+    ? currentName
+    : t('editor.newConfigName');
   // Keyed on what the state *is* rather than on the sentence, so switching
   // language does not read as the document having changed.
-  const stateKey = currentId === null ? 'new' : dirty ? 'dirty' : 'saved';
-  const state = currentId === null
-    ? t('editor.notSavedYet')
-    : dirty
-      ? t('cloud.unsaved')
-      : t('cloud.save.saved');
+  const stateKey = IS_LOCAL_MODE ? 'local' : currentId === null ? 'new' : dirty ? 'dirty' : 'saved';
+  const state = IS_LOCAL_MODE
+    ? t('editor.localDraft')
+    : currentId === null
+      ? t('editor.notSavedYet')
+      : dirty
+        ? t('cloud.unsaved')
+        : t('cloud.save.saved');
 
   return (
     <div className="h-screen flex flex-col" style={{ backgroundColor: 'var(--bg-secondary)' }}>
@@ -99,7 +104,7 @@ export function AppLayout() {
                   has never been saved is named by the dialog that saves it, and
                   a second way to name it beforehand would be a field whose value
                   that dialog then asks for again. */}
-              {currentId !== null && (
+              {!IS_LOCAL_MODE && currentId !== null && (
                 <motion.button
                   type="button"
                   onClick={() => setDetailsOpen(true)}
@@ -137,7 +142,7 @@ export function AppLayout() {
               rather than across the header among the controls that only change
               how the app looks. It renders nothing while signed out, so the
               title keeps the left edge to itself. */}
-          <SaveButton />
+          {!IS_LOCAL_MODE && <SaveButton />}
         </div>
 
         <div className="flex items-center gap-3 shrink-0">
@@ -161,7 +166,9 @@ export function AppLayout() {
         </div>
       </div>
 
-      <ConfigDetailsDialog isOpen={detailsOpen} onClose={() => setDetailsOpen(false)} />
+      {!IS_LOCAL_MODE && (
+        <ConfigDetailsDialog isOpen={detailsOpen} onClose={() => setDetailsOpen(false)} />
+      )}
     </div>
   );
 }

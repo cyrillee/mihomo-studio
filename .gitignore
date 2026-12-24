@@ -34,6 +34,8 @@ dist-ssr
 *.sw?
 plans
 .*/
+!.github/
+!.github/**
 deploy/deployment.yaml
 
 # Strict-audit scratch space: generated YAML, mihomo logs, temp certs (P2+).
