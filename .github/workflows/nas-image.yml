@@ -34,6 +34,14 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: read
+    outputs:
+      version_tag: ${{ steps.meta.outputs.version_tag }}
+      image_version: ${{ steps.meta.outputs.image_version }}
+      image_sha: ${{ steps.meta.outputs.image_sha }}
+      image_id: ${{ steps.export.outputs.image_id }}
+      tar_name: ${{ steps.export.outputs.tar_name }}
+      tar_sha256: ${{ steps.export.outputs.tar_sha256 }}
+      artifact_name: ${{ steps.export.outputs.artifact_name }}
     env:
       MIHOMO_VERSION: v1.19.35
       MIHOMO_FLAVOR: linux-amd64-compatible
@@ -103,7 +111,7 @@ jobs:
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
 
-      - name: Build single-container linux/amd64 Docker image (validation)
+      - name: Build single-container linux/amd64 Docker image
         uses: docker/build-push-action@v6
         with:
           context: .
@@ -126,62 +134,90 @@ jobs:
           SMOKE_IMAGE: ${{ steps.meta.outputs.image_version }}
         run: bash scripts/nas-smoke.sh "${SMOKE_IMAGE}"
 
+      - name: Export exact smoke-tested image tarball & checksum (workflow_dispatch only)
+        id: export
+        if: github.event_name == 'workflow_dispatch' && (inputs.publish_ghcr || inputs.upload_tar_artifact)
+        env:
+          IMAGE_VERSION: ${{ steps.meta.outputs.image_version }}
+          IMAGE_SHA: ${{ steps.meta.outputs.image_sha }}
+          VERSION_TAG: ${{ steps.meta.outputs.version_tag }}
+          SHORT_SHA: ${{ steps.meta.outputs.short_sha }}
+          UPLOAD_TAR: ${{ inputs.upload_tar_artifact }}
+          RUN_ID: ${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          IMAGE_ID="$(docker image inspect --format '{{.Id}}' "${IMAGE_VERSION}")"
+          SHA_IMAGE_ID="$(docker image inspect --format '{{.Id}}' "${IMAGE_SHA}")"
+          if [ -z "${IMAGE_ID}" ] || [ "${IMAGE_ID}" != "${SHA_IMAGE_ID}" ]; then
+            echo "ERROR: version tag and sha tag image IDs do not match (${IMAGE_ID} vs ${SHA_IMAGE_ID})" >&2
+            exit 1
+          fi
+          mkdir -p dist-image
+          TAR_NAME="mihomo-studio-nas-linux-amd64-${VERSION_TAG}-${SHORT_SHA}.tar.gz"
+          docker save "${IMAGE_VERSION}" "${IMAGE_SHA}" | gzip -9 > "dist-image/${TAR_NAME}"
+          (cd dist-image && sha256sum "${TAR_NAME}" > "${TAR_NAME}.sha256")
+          TAR_SHA256="$(awk '{print $1}' "dist-image/${TAR_NAME}.sha256")"
+          if [ "${UPLOAD_TAR}" = "true" ]; then
+            ARTIFACT_NAME="mihomo-studio-nas-linux-amd64-${VERSION_TAG}"
+          else
+            ARTIFACT_NAME="verified-image-handoff-${RUN_ID}"
+          fi
+          ls -lh dist-image/
+          {
+            printf 'image_id=%s\n' "${IMAGE_ID}"
+            printf 'tar_name=%s\n' "${TAR_NAME}"
+            printf 'tar_sha256=%s\n' "${TAR_SHA256}"
+            printf 'artifact_name=%s\n' "${ARTIFACT_NAME}"
+          } >> "${GITHUB_OUTPUT}"
+
+      - name: Upload exact verified image artifact (workflow_dispatch only)
+        if: github.event_name == 'workflow_dispatch' && (inputs.publish_ghcr || inputs.upload_tar_artifact)
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.export.outputs.artifact_name }}
+          path: dist-image/*
+          retention-days: ${{ inputs.upload_tar_artifact && 14 || 1 }}
+
   publish:
-    name: Publish Verified Image (GHCR & NAS Tarball)
+    name: Publish Exact Verified Image to GHCR
     needs: validate-and-smoke
-    if: github.event_name == 'workflow_dispatch' && (inputs.publish_ghcr || inputs.upload_tar_artifact)
+    if: github.event_name == 'workflow_dispatch' && inputs.publish_ghcr
     runs-on: ubuntu-latest
     permissions:
       contents: read
       packages: write
-    env:
-      MIHOMO_VERSION: v1.19.35
-      MIHOMO_FLAVOR: linux-amd64-compatible
-      MIHOMO_GZ_SHA256: 798912cbd19709af3851cfa774870c60750f6475d78dbf3379b56c68cd81ed6f
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
+      - name: Download exact smoke-tested image artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ needs.validate-and-smoke.outputs.artifact_name }}
+          path: dist-image
 
-      - name: Validate image metadata safely via env
-        id: meta
+      - name: Verify tarball checksum and load exact smoke-tested image
         env:
-          RAW_IMAGE_TAG: ${{ inputs.image_tag }}
+          IMAGE_VERSION: ${{ needs.validate-and-smoke.outputs.image_version }}
+          IMAGE_SHA: ${{ needs.validate-and-smoke.outputs.image_sha }}
+          EXPECTED_IMAGE_ID: ${{ needs.validate-and-smoke.outputs.image_id }}
+          TAR_NAME: ${{ needs.validate-and-smoke.outputs.tar_name }}
+          EXPECTED_TAR_SHA256: ${{ needs.validate-and-smoke.outputs.tar_sha256 }}
         run: |
           set -euo pipefail
-          REPO_LOWER="$(printf '%s' "${GITHUB_REPOSITORY}" | tr '[:upper:]' '[:lower:]')"
-          SHORT_SHA="$(printf '%s' "${GITHUB_SHA}" | cut -c1-12)"
-          SAFE_TAG="$(bash scripts/validate-docker-tag.sh "${RAW_IMAGE_TAG}")"
-          {
-            printf 'repo=%s\n' "${REPO_LOWER}"
-            printf 'short_sha=%s\n' "${SHORT_SHA}"
-            printf 'version_tag=%s\n' "${SAFE_TAG}"
-            printf 'sha_tag=sha-%s\n' "${SHORT_SHA}"
-            printf 'image_version=ghcr.io/%s:%s\n' "${REPO_LOWER}" "${SAFE_TAG}"
-            printf 'image_sha=ghcr.io/%s:sha-%s\n' "${REPO_LOWER}" "${SHORT_SHA}"
-          } >> "${GITHUB_OUTPUT}"
-
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
-
-      - name: Build linux/amd64 image from verified cache
-        uses: docker/build-push-action@v6
-        with:
-          context: .
-          file: deploy/nas.Dockerfile
-          platforms: linux/amd64
-          load: true
-          push: false
-          build-args: |
-            MIHOMO_VERSION=${{ env.MIHOMO_VERSION }}
-            MIHOMO_FLAVOR=${{ env.MIHOMO_FLAVOR }}
-            MIHOMO_GZ_SHA256=${{ env.MIHOMO_GZ_SHA256 }}
-          tags: |
-            ${{ steps.meta.outputs.image_version }}
-            ${{ steps.meta.outputs.image_sha }}
-          cache-from: type=gha
+          (cd dist-image && sha256sum -c "${TAR_NAME}.sha256")
+          ACTUAL_TAR_SHA256="$(awk '{print $1}' "dist-image/${TAR_NAME}.sha256")"
+          if [ "${ACTUAL_TAR_SHA256}" != "${EXPECTED_TAR_SHA256}" ]; then
+            echo "ERROR: tarball sha256 mismatch (${ACTUAL_TAR_SHA256} != ${EXPECTED_TAR_SHA256})" >&2
+            exit 1
+          fi
+          gzip -dc "dist-image/${TAR_NAME}" | docker load
+          LOADED_VER_ID="$(docker image inspect --format '{{.Id}}' "${IMAGE_VERSION}")"
+          LOADED_SHA_ID="$(docker image inspect --format '{{.Id}}' "${IMAGE_SHA}")"
+          if [ "${LOADED_VER_ID}" != "${EXPECTED_IMAGE_ID}" ] || [ "${LOADED_SHA_ID}" != "${EXPECTED_IMAGE_ID}" ]; then
+            echo "ERROR: loaded image ID mismatch (ver=${LOADED_VER_ID} sha=${LOADED_SHA_ID} want=${EXPECTED_IMAGE_ID})" >&2
+            exit 1
+          fi
+          echo "Verified exact smoke-tested image ID: ${LOADED_VER_ID}"
 
       - name: Login to GitHub Container Registry (GITHUB_TOKEN)
-        if: ${{ inputs.publish_ghcr }}
         uses: docker/login-action@v3
         with:
           registry: ghcr.io
@@ -189,33 +225,10 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Push verified image tags to GHCR
-        if: ${{ inputs.publish_ghcr }}
         env:
-          IMAGE_VERSION: ${{ steps.meta.outputs.image_version }}
-          IMAGE_SHA: ${{ steps.meta.outputs.image_sha }}
+          IMAGE_VERSION: ${{ needs.validate-and-smoke.outputs.image_version }}
+          IMAGE_SHA: ${{ needs.validate-and-smoke.outputs.image_sha }}
         run: |
           set -euo pipefail
           docker push "${IMAGE_VERSION}"
           docker push "${IMAGE_SHA}"
-
-      - name: Export docker image tarball for offline NAS import
-        if: ${{ inputs.upload_tar_artifact }}
-        env:
-          IMAGE_VERSION: ${{ steps.meta.outputs.image_version }}
-          VERSION_TAG: ${{ steps.meta.outputs.version_tag }}
-          SHORT_SHA: ${{ steps.meta.outputs.short_sha }}
-        run: |
-          set -euo pipefail
-          mkdir -p dist-image
-          TAR_NAME="mihomo-studio-nas-linux-amd64-${VERSION_TAG}-${SHORT_SHA}.tar.gz"
-          docker save "${IMAGE_VERSION}" | gzip -9 > "dist-image/${TAR_NAME}"
-          sha256sum "dist-image/${TAR_NAME}" > "dist-image/${TAR_NAME}.sha256"
-          ls -lh dist-image/
-
-      - name: Upload docker image tarball artifact
-        if: ${{ inputs.upload_tar_artifact }}
-        uses: actions/upload-artifact@v4
-        with:
-          name: mihomo-studio-nas-linux-amd64-${{ steps.meta.outputs.version_tag }}
-          path: dist-image/*
-          retention-days: 14
