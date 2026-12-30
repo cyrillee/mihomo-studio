@@ -270,4 +270,37 @@ rules:
 	if _, err := r.Validate(context.Background(), []byte("mode: rule\n")); err == nil || !strings.Contains(err.Error(), "incomplete geodata") {
 		t.Fatalf("expected incomplete geodata error, got %v", err)
 	}
+
+	// Zero-byte geodata file must also be rejected as incomplete.
+	emptyGeo := filepath.Join(dir, "geo-empty")
+	if err := os.MkdirAll(emptyGeo, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"country.mmdb", "geoip.dat", "geosite.dat"} {
+		if err := os.WriteFile(filepath.Join(emptyGeo, name), []byte("stub"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(emptyGeo, "ASN.mmdb"), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	rEmpty := NewExecRunner(stub, emptyGeo, 5*time.Second, 1)
+	if _, err := rEmpty.Validate(context.Background(), []byte("mode: rule\n")); err == nil || !strings.Contains(err.Error(), "incomplete geodata") {
+		t.Fatalf("expected incomplete geodata error for empty ASN.mmdb, got %v", err)
+	}
+
+	// Capitalized Linux filenames from a read-only user mount (matching mihomo v1.19.35 EqualFold lookup) must stage cleanly.
+	capGeo := filepath.Join(dir, "geo-cap")
+	if err := os.MkdirAll(capGeo, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"Country.mmdb", "GeoIP.dat", "GeoSite.dat", "ASN.mmdb"} {
+		if err := os.WriteFile(filepath.Join(capGeo, name), []byte("stub"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	rCap := NewExecRunner(stub, capGeo, 5*time.Second, 1)
+	if res, err := rCap.Validate(context.Background(), []byte("mode: rule\n")); err != nil || !res.Valid {
+		t.Fatalf("expected capitalized canonical geodata mount to validate, res=%+v err=%v", res, err)
+	}
 }

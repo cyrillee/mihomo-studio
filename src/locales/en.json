@@ -10,6 +10,9 @@
     "signOutConfirmMessage": "Signing out immediately revokes your active session cookie on the server. You will need to sign in again to edit or publish configs.",
     "signOutClearDraftsLabel": "Also clear local config drafts in this browser",
     "signOutClearDraftsHint": "Recommended on shared or work computers. Leave unchecked to keep your browser drafts; published NAS configs and subscription links are unaffected.",
+    "signOutErrorNetwork": "Could not reach the local server; your session has not been revoked. Check your connection and retry.",
+    "signOutErrorFailed": "Sign-out failed ({{reason}}); your server session may still be active. Please retry.",
+    "signOutRetry": "Retry Sign Out",
     "localModeTitle": "NAS Local Mode (No Database / Browser Local Drafts)",
     "localModeIntro": "Drafts are auto-saved in your browser with full YAML import/export, multi-source HTTP proxy-providers, and unknown field preservation. Use Kernel Validate to run real mihomo -t verification, or Publish to atomically serve validated YAML on the isolated subscription port for OpenClash / Stash.",
     "publish": {

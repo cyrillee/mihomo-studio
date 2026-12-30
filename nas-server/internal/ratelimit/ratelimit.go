@@ -6,17 +6,22 @@ import (
 	"time"
 )
 
-const maxKeys = 50_000
+const (
+	maxKeys              = 50_000
+	defaultSweepCooldown = 5 * time.Second
+)
 
 // Limiter implements a bounded in-memory token bucket keyed by client IP.
 type Limiter struct {
-	mu        sync.Mutex
-	buckets   map[string]*bucket
-	rate      float64
-	burst     float64
-	idle      time.Duration
-	lastSweep time.Time
-	now       func() time.Time
+	mu            sync.Mutex
+	buckets       map[string]*bucket
+	rate          float64
+	burst         float64
+	idle          time.Duration
+	sweepCooldown time.Duration
+	lastSweep     time.Time
+	sweepCount    uint64
+	now           func() time.Time
 }
 
 type bucket struct {
@@ -31,12 +36,17 @@ func New(limit int, window time.Duration) *Limiter {
 	if window <= 0 {
 		window = time.Minute
 	}
+	cooldown := defaultSweepCooldown
+	if window < cooldown {
+		cooldown = window
+	}
 	return &Limiter{
-		buckets: make(map[string]*bucket),
-		rate:    float64(limit) / window.Seconds(),
-		burst:   float64(limit),
-		idle:    window,
-		now:     time.Now,
+		buckets:       make(map[string]*bucket),
+		rate:          float64(limit) / window.Seconds(),
+		burst:         float64(limit),
+		idle:          window,
+		sweepCooldown: cooldown,
+		now:           time.Now,
 	}
 }
 
@@ -55,12 +65,12 @@ func (l *Limiter) Allow(key string) (bool, time.Duration) {
 
 	b, ok := l.buckets[key]
 	if !ok {
-		if len(l.buckets) >= maxKeys {
+		if len(l.buckets) >= maxKeys && now.Sub(l.lastSweep) >= l.sweepCooldown {
 			l.sweepIdleLocked(now)
 		}
 		if len(l.buckets) >= maxKeys {
-			// Table is still saturated with active keys: fail closed for unseen keys
-			// instead of clearing the map (which would reset active attackers' buckets).
+			// Table is still saturated with active keys: fail closed in O(1) for unseen
+			// keys instead of rescanning all 50k buckets on every request or wiping the map.
 			return false, l.idle
 		}
 		b = &bucket{tokens: l.burst, last: now}
@@ -81,6 +91,7 @@ func (l *Limiter) Allow(key string) (bool, time.Duration) {
 
 func (l *Limiter) sweepIdleLocked(now time.Time) {
 	l.lastSweep = now
+	l.sweepCount++
 	for key, b := range l.buckets {
 		if now.Sub(b.last) >= l.idle {
 			delete(l.buckets, key)

@@ -20,7 +20,7 @@ const CookieName = "mihomo_nas_session"
 // Manager handles same-origin local password authentication and signed session cookies.
 type Manager struct {
 	mu           sync.RWMutex
-	epoch        uint64
+	gen          string
 	usernameHash [32]byte
 	hasUsername  bool
 	passwordHash [32]byte
@@ -31,13 +31,22 @@ type Manager struct {
 }
 
 type sessionPayload struct {
-	Sub   string `json:"sub"`
-	Exp   int64  `json:"exp"`
-	Epoch uint64 `json:"ep,omitempty"`
+	Sub string `json:"sub"`
+	Exp int64  `json:"exp"`
+	Gen string `json:"gen"`
+}
+
+func randomGeneration() string {
+	var b [16]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		panic("auth: failed to generate random session generation: " + err.Error())
+	}
+	return base64.RawURLEncoding.EncodeToString(b[:])
 }
 
 func NewManager(username, password string, secret []byte, ttl time.Duration, cookieSecure string) *Manager {
 	m := &Manager{
+		gen:          randomGeneration(),
 		hasUsername:  username != "",
 		passwordHash: sha256.Sum256([]byte(password)),
 		secret:       append([]byte(nil), secret...),
@@ -69,19 +78,23 @@ func (m *Manager) VerifyCredentials(username, password string) bool {
 	return userMatch && passMatch
 }
 
-// RevokeAllSessions advances the in-memory session epoch so any previously
-// issued session cookies are rejected immediately server-side.
+// RevokeAllSessions rotates the in-memory random session generation so any
+// previously issued session cookies are rejected immediately server-side.
+// Because every NewManager initializes a fresh 128-bit random generation,
+// revoked cookies can never resurrect after a process restart even when
+// NAS_SESSION_SECRET is fixed.
 func (m *Manager) RevokeAllSessions() {
+	next := randomGeneration()
 	m.mu.Lock()
-	m.epoch++
+	m.gen = next
 	m.mu.Unlock()
 }
 
-func (m *Manager) currentEpoch() uint64 {
+func (m *Manager) currentGen() string {
 	m.mu.RLock()
-	ep := m.epoch
+	g := m.gen
 	m.mu.RUnlock()
-	return ep
+	return g
 }
 
 // IssueCookie creates a signed HttpOnly SameSite=Lax session cookie.
@@ -89,9 +102,9 @@ func (m *Manager) currentEpoch() uint64 {
 func (m *Manager) IssueCookie(isHTTPS bool) (*http.Cookie, error) {
 	exp := m.now().Add(m.ttl)
 	payloadBytes, err := json.Marshal(sessionPayload{
-		Sub:   "nas-local",
-		Exp:   exp.Unix(),
-		Epoch: m.currentEpoch(),
+		Sub: "nas-local",
+		Exp: exp.Unix(),
+		Gen: m.currentGen(),
 	})
 	if err != nil {
 		return nil, err
@@ -126,7 +139,7 @@ func (m *Manager) ClearCookie(isHTTPS bool) *http.Cookie {
 	}
 }
 
-// IsAuthenticated validates the request's session cookie, including server-side revocation epoch.
+// IsAuthenticated validates the request's session cookie, including the active random session generation.
 func (m *Manager) IsAuthenticated(r *http.Request) bool {
 	cookie, err := r.Cookie(CookieName)
 	if err != nil || cookie.Value == "" {
@@ -155,7 +168,8 @@ func (m *Manager) IsAuthenticated(r *http.Request) bool {
 	if payload.Sub != "nas-local" {
 		return false
 	}
-	if payload.Epoch != m.currentEpoch() {
+	curGen := m.currentGen()
+	if payload.Gen == "" || len(payload.Gen) != len(curGen) || subtle.ConstantTimeCompare([]byte(payload.Gen), []byte(curGen)) != 1 {
 		return false
 	}
 	return m.now().Unix() < payload.Exp

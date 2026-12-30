@@ -870,6 +870,25 @@ func TestSecurityHardeningAuthCSRFProxyRevocationAndLogs(t *testing.T) {
 		t.Fatalf("replayed cookie after logout status=%d, want 401", w.Code)
 	}
 
+	// Simulate server restart with the exact same fixed SessionSecret:
+	// the revoked cookie MUST NOT resurrect, and a fresh login MUST work cleanly.
+	restartedAdmin := New(rig.cfg, runner, rig.store, rig.logger)
+	replayAfterRestart := httptest.NewRequest(http.MethodGet, "http://nas.local:8080/api/v1/local-sub", nil)
+	replayAfterRestart.AddCookie(httpsCookie)
+	w = httptest.NewRecorder()
+	restartedAdmin.ServeHTTP(w, replayAfterRestart)
+	if w.Code != http.StatusUnauthorized {
+		t.Fatalf("revoked cookie resurrected after restart with same fixed SessionSecret: status=%d, want 401", w.Code)
+	}
+	freshAfterRestart := loginCookie(t, restartedAdmin, "", "nas-secret-password-999")
+	freshCheck := httptest.NewRequest(http.MethodGet, "http://nas.local:8080/api/v1/local-sub", nil)
+	freshCheck.AddCookie(freshAfterRestart)
+	w = httptest.NewRecorder()
+	restartedAdmin.ServeHTTP(w, freshCheck)
+	if w.Code != http.StatusOK {
+		t.Fatalf("fresh login after restart failed: status=%d", w.Code)
+	}
+
 	// 7. Per-IP login rate limit enforces 429 even when untrusted peer varies X-Forwarded-For.
 	for i := 0; i < 4; i++ {
 		lr := httptest.NewRequest(http.MethodPost, "http://nas.local:8080/api/v1/local-auth/login", strings.NewReader(`{"password":"bad"}`))

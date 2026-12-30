@@ -1,8 +1,10 @@
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
-import { beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { MihomoYAMLImporter } from '../../core/importers';
 import { MihomoExporter } from '../../core/exporters';
+import { logoutLocalSession } from '../../api/mihomo';
+import { executeLocalLogout } from '../../components/common/LocalLogoutButton';
 import {
   clearAllLocalDrafts,
   irKeyFor,
@@ -33,14 +35,27 @@ class MemoryStorage implements Storage {
 }
 
 describe('NAS local security hardening', () => {
+  let replaceSpy: ReturnType<typeof vi.fn>;
+  const origFetch = globalThis.fetch;
+
   beforeEach(() => {
     const ls = new MemoryStorage();
     const ss = new MemoryStorage();
+    replaceSpy = vi.fn();
     Object.defineProperty(globalThis, 'window', {
-      value: { localStorage: ls, sessionStorage: ss },
+      value: {
+        localStorage: ls,
+        sessionStorage: ss,
+        location: { replace: replaceSpy },
+      },
       configurable: true,
       writable: true,
     });
+  });
+
+  afterEach(() => {
+    globalThis.fetch = origFetch;
+    vi.restoreAllMocks();
   });
 
   it('index.html has zero third-party CDN links and zero inline scripts', () => {
@@ -70,6 +85,90 @@ describe('NAS local security hardening', () => {
     expect(window.localStorage.getItem(metaKeyFor(slot))).toBeNull();
     expect(window.localStorage.getItem('mihomo-server-draft')).toBeNull();
     expect(window.localStorage.getItem('mihomo-ui-storage')).toBe('{"state":{"theme":"dark"}}');
+  });
+
+  it('logoutLocalSession reports 200, 403, 500, and network errors without blindly redirecting', async () => {
+    globalThis.fetch = vi.fn().mockResolvedValueOnce(
+      new Response(JSON.stringify({ ok: true }), { status: 200 }),
+    );
+    expect(await logoutLocalSession()).toEqual({ ok: true });
+    expect(replaceSpy).not.toHaveBeenCalled();
+
+    globalThis.fetch = vi.fn().mockResolvedValueOnce(
+      new Response(JSON.stringify({ error: { message: 'Cross-origin request rejected' } }), {
+        status: 403,
+        headers: { 'Content-Type': 'application/json' },
+      }),
+    );
+    expect(await logoutLocalSession()).toEqual({
+      ok: false,
+      status: 403,
+      message: 'Cross-origin request rejected',
+    });
+    expect(replaceSpy).not.toHaveBeenCalled();
+
+    globalThis.fetch = vi.fn().mockResolvedValueOnce(
+      new Response('internal error', { status: 500 }),
+    );
+    expect(await logoutLocalSession()).toEqual({
+      ok: false,
+      status: 500,
+      message: 'HTTP 500',
+    });
+    expect(replaceSpy).not.toHaveBeenCalled();
+
+    globalThis.fetch = vi.fn().mockRejectedValueOnce(new TypeError('Failed to fetch'));
+    expect(await logoutLocalSession()).toEqual({
+      ok: false,
+      message: 'network',
+    });
+    expect(replaceSpy).not.toHaveBeenCalled();
+  });
+
+  it('executeLocalLogout preserves drafts and stays on page on failure, and only clears drafts when checked and confirmed on success', async () => {
+    const slot = newDocumentSlot();
+    const seedDrafts = () => {
+      window.localStorage.setItem(irKeyFor(slot), '{"state":{"proxies":[]}}');
+      window.localStorage.setItem(metaKeyFor(slot), '{"state":{"dirty":true}}');
+      window.localStorage.setItem('mihomo-ui-storage', '{"state":{"theme":"dark"}}');
+    };
+
+    // 1. Failure (403/500/network) even with clearDrafts=true MUST NOT clear drafts or redirect.
+    seedDrafts();
+    const failOutcome = await executeLocalLogout({
+      clearDrafts: true,
+      logout: async () => ({ ok: false, status: 403, message: 'Cross-origin request rejected' }),
+    });
+    expect(failOutcome).toEqual({
+      ok: false,
+      status: 403,
+      message: 'Cross-origin request rejected',
+    });
+    expect(window.localStorage.getItem(irKeyFor(slot))).not.toBeNull();
+    expect(replaceSpy).not.toHaveBeenCalled();
+
+    // 2. Success with clearDrafts=false redirects to /login and keeps drafts untouched.
+    const keepOutcome = await executeLocalLogout({
+      clearDrafts: false,
+      logout: async () => ({ ok: true }),
+    });
+    expect(keepOutcome).toEqual({ ok: true });
+    expect(window.localStorage.getItem(irKeyFor(slot))).not.toBeNull();
+    expect(replaceSpy).toHaveBeenCalledTimes(1);
+    expect(replaceSpy).toHaveBeenCalledWith('/login');
+
+    // 3. Success with clearDrafts=true clears drafts (keeping UI prefs) and redirects to /login.
+    replaceSpy.mockClear();
+    const clearOutcome = await executeLocalLogout({
+      clearDrafts: true,
+      logout: async () => ({ ok: true }),
+    });
+    expect(clearOutcome).toEqual({ ok: true });
+    expect(window.localStorage.getItem(irKeyFor(slot))).toBeNull();
+    expect(window.localStorage.getItem(metaKeyFor(slot))).toBeNull();
+    expect(window.localStorage.getItem('mihomo-ui-storage')).toBe('{"state":{"theme":"dark"}}');
+    expect(replaceSpy).toHaveBeenCalledTimes(1);
+    expect(replaceSpy).toHaveBeenCalledWith('/login');
   });
 
   it('round-trips a full Mihomo config with proxies, providers, groups, GEOIP, and GEOSITE rules', async () => {

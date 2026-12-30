@@ -52,9 +52,13 @@ var (
 	yamlAliasRe  = regexp.MustCompile(`(?:^|[\s:\[{,-])\*([A-Za-z0-9_-]+)(?:$|[\s,\]\}])`)
 )
 
-// preflightYAML rejects pathological inputs (NUL bytes or excessive YAML anchor/alias
-// fan-out bombs) before spawning the mihomo subprocess, while keeping all normal
-// Mihomo configs (including standard anchors/merges, wildcards, and regex filters) intact.
+// preflightYAML is a lightweight heuristic pre-check that rejects NUL bytes and
+// high-volume YAML anchor/alias counts before spawning the mihomo subprocess,
+// while preserving normal Mihomo configs (standard anchors/merges, wildcards,
+// and regex filters). It is NOT a full YAML parser and cannot block all crafted
+// exponential alias bombs on its own; defense in depth also relies on request
+// body caps, validation concurrency limits, timeouts, process-group kill, and
+// container mem_limit.
 func preflightYAML(config []byte) error {
 	if bytes.IndexByte(config, 0) >= 0 {
 		return fmt.Errorf("%w: NUL bytes are not allowed in YAML", ErrUnsafeYAML)
@@ -199,11 +203,15 @@ func (r *ExecRunner) release() {
 	<-r.sem
 }
 
-// stageGeodata symlinks pre-baked geodata files (country.mmdb, geoip.dat,
-// geosite.dat, ASN.mmdb, etc.) into the isolated per-run working directory so
-// `mihomo -t` never tries to download them over the network.
-// When geodataDir is configured, verifies the 4 required geodata databases are
-// present and non-empty to prevent silent fallback to outbound geox-url downloads.
+// stageGeodata symlinks pre-baked or user-mounted read-only geodata files
+// (country.mmdb/geoip.db/geoip.metadb, geoip.dat, geosite.dat, ASN.mmdb,
+// matched case-insensitively like mihomo v1.19.35's constant/path.go) into
+// the isolated per-run working directory.
+// When geodataDir is configured, it verifies all 4 required files exist as
+// non-empty regular files so missing/empty mounts fail closed instead of
+// silently falling back to outbound geox-url downloads. Note: this checks
+// presence and non-zero size only — it does not parse/verify binary geodata
+// integrity or impose OS-level network egress isolation.
 func stageGeodata(geodataDir, workDir string) error {
 	if strings.TrimSpace(geodataDir) == "" {
 		return nil

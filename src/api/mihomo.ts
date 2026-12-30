@@ -128,16 +128,34 @@ export async function fetchMihomoVersion(): Promise<string | null> {
   }
 }
 
-export async function logoutLocalSession(): Promise<void> {
+export type LogoutOutcome =
+  | { ok: true }
+  | { ok: false; status?: number; message: string };
+
+export async function logoutLocalSession(): Promise<LogoutOutcome> {
+  let response: Response;
   try {
-    await fetch(`${API_BASE_URL}/api/v1/local-auth/logout`, {
+    response = await fetch(`${API_BASE_URL}/api/v1/local-auth/logout`, {
       method: 'POST',
+      headers: { Accept: 'application/json' },
       credentials: 'same-origin',
     });
   } catch {
-    // Redirect to /login regardless so the gate re-verifies the session.
+    return { ok: false, message: 'network' };
   }
-  if (typeof window !== 'undefined') {
-    window.location.replace('/login');
+
+  if (response.ok) {
+    return { ok: true };
   }
+
+  let message = `HTTP ${response.status}`;
+  try {
+    const body = (await response.json()) as { error?: { message?: string } };
+    if (body.error?.message) {
+      message = body.error.message;
+    }
+  } catch {
+    // Non-JSON failure body; fall back to HTTP status.
+  }
+  return { ok: false, status: response.status, message };
 }
