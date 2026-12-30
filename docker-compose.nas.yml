@@ -66,14 +66,19 @@ services:
       # 【可选】订阅下载端每 IP 每分钟限流（默认 60）
       SUB_RATE_LIMIT: "${SUB_RATE_LIMIT:-60}"
 
-      # 【推荐】配合本机群晖/Nginx 反向代理使用，默认信任 127.0.0.1（如反代位于 Docker 网桥请追加网段，如 127.0.0.1,172.16.0.0/12）
-      TRUSTED_PROXIES: "${TRUSTED_PROXIES:-127.0.0.1}"
+      # 【推荐】配合本机群晖/Nginx 反向代理使用。容器位于专用 bridge 网段（默认网关 172.30.240.1），
+      # 宿主机反代访问 127.0.0.1:18080/18081 经 Docker NAT 进入容器时源 IP 为网桥网关而非 127.0.0.1；
+      # 请仅信任精确的网关/反代单 IP（勿放宽为整个 172.16.0.0/12，避免其他容器伪造 X-Forwarded-For）。
+      TRUSTED_PROXIES: "${TRUSTED_PROXIES:-127.0.0.1,172.30.240.1}"
 
       # 真实 mihomo -t 校验资源上限（适配 DS224+ Intel J4125）
       MIHOMO_VALIDATE_TIMEOUT: "${MIHOMO_VALIDATE_TIMEOUT:-10s}"
       NAS_VALIDATE_MAX_BYTES: "${NAS_VALIDATE_MAX_BYTES:-2097152}"
       NAS_VALIDATE_MAX_CONCURRENCY: "${NAS_VALIDATE_MAX_CONCURRENCY:-2}"
       NAS_VALIDATE_RATE_LIMIT: "${NAS_VALIDATE_RATE_LIMIT:-20}"
+
+    networks:
+      - mihomo_nas_net
 
     # 最小权限加固：只读根文件系统、丢弃全部 Linux Capabilities、禁止提权
     # 唯一可写路径为挂载的 /data（持久化发布目录）与内存 tmpfs /tmp（mihomo -t 临时校验目录）
@@ -89,3 +94,11 @@ services:
     # 轻量资源限制（按 DS224+ 内存情况可酌情调整）
     mem_limit: 512m
     pids_limit: 128
+
+networks:
+  mihomo_nas_net:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: "${NAS_DOCKER_SUBNET:-172.30.240.0/29}"
+          gateway: "${NAS_DOCKER_GATEWAY:-172.30.240.1}"

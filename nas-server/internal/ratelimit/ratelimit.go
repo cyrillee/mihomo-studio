@@ -49,10 +49,20 @@ func (l *Limiter) Allow(key string) (bool, time.Duration) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 
-	l.sweep(now)
+	if now.Sub(l.lastSweep) >= l.idle {
+		l.sweepIdleLocked(now)
+	}
 
 	b, ok := l.buckets[key]
 	if !ok {
+		if len(l.buckets) >= maxKeys {
+			l.sweepIdleLocked(now)
+		}
+		if len(l.buckets) >= maxKeys {
+			// Table is still saturated with active keys: fail closed for unseen keys
+			// instead of clearing the map (which would reset active attackers' buckets).
+			return false, l.idle
+		}
 		b = &bucket{tokens: l.burst, last: now}
 		l.buckets[key] = b
 	} else {
@@ -69,17 +79,11 @@ func (l *Limiter) Allow(key string) (bool, time.Duration) {
 	return false, wait.Round(time.Second) + time.Second
 }
 
-func (l *Limiter) sweep(now time.Time) {
-	if len(l.buckets) <= maxKeys && now.Sub(l.lastSweep) < l.idle {
-		return
-	}
+func (l *Limiter) sweepIdleLocked(now time.Time) {
 	l.lastSweep = now
 	for key, b := range l.buckets {
 		if now.Sub(b.last) >= l.idle {
 			delete(l.buckets, key)
 		}
-	}
-	if len(l.buckets) > maxKeys {
-		l.buckets = make(map[string]*bucket)
 	}
 }

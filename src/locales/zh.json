@@ -6,6 +6,10 @@
   "nas": {
     "subtitle": "NAS 本地可视化配置与真实 Mihomo 内核校验",
     "signOutTitle": "退出当前本地访问会话",
+    "signOutConfirmTitle": "退出登录",
+    "signOutConfirmMessage": "退出后当前会话 Cookie 将立即在服务端失效，需要重新输入密码才能继续编辑或发布配置。",
+    "signOutClearDraftsLabel": "同时清除此浏览器中的本地配置草稿",
+    "signOutClearDraftsHint": "适用于公司电脑或共用设备；不勾选则保留当前浏览器草稿，NAS 上已发布的配置与订阅链接不受影响。",
     "localModeTitle": "NAS 本地模式（无数据库 / 浏览器本地草稿）",
     "localModeIntro": "配置草稿自动保存在当前浏览器本地，支持 YAML 导入/导出、多 HTTP proxy-providers 订阅源与高级字段保留。点击右侧「内核校验」会调用容器内真实 mihomo -t 二进制校验，也可通过「发布订阅」将校验通过的 YAML 原子发布到独立订阅端口供 OpenClash / Stash 拉取。",
     "publish": {
@@ -2496,6 +2500,7 @@
     "signInForServer": "登录后可通过服务器获取。",
     "error": {
       "fetchFailed": "获取失败（状态：{{status}}）",
+      "disabledInLocalMode": "NAS 本地模式已禁用远程 URL 拉取，请使用本地文件上传或粘贴导入。",
       "unreachable": "无法访问该服务器。它可能不允许浏览器直接请求 —— 请尝试\"通过服务器获取\"。",
       "serverUnreachable": "无法连接到配置服务器",
       "serverFetch": "服务器无法获取该链接",

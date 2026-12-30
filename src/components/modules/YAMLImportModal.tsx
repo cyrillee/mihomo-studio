@@ -57,6 +57,7 @@ export function YAMLImportModal({ isOpen, onClose }: YAMLImportModalProps) {
   // import replaces the whole configuration, and a document nobody has looked at
   // is a poor thing to replace it with.
   const handleFetchFromUrl = async () => {
+    if (IS_LOCAL_MODE) return;
     const url = sourceUrl.trim();
 
     if (!url) {
@@ -212,53 +213,53 @@ export function YAMLImportModal({ isOpen, onClose }: YAMLImportModalProps) {
           />
         </div>
 
-        {/* From a link */}
-        <div className="mb-4">
-          <label
-            htmlFor="yaml-source-url"
-            className="block text-sm font-medium mb-2"
-            style={{ color: 'var(--text-primary)' }}
-          >
-            {t('yamlImport.fromUrl')}
-          </label>
-          <div className="flex gap-2">
-            <input
-              id="yaml-source-url"
-              type="text"
-              value={sourceUrl}
-              onChange={(e) => {
-                setSourceUrl(e.target.value);
-                setResult(null);
-              }}
-              placeholder={t('yamlImport.urlPlaceholder')}
-              className="flex-1 min-w-0 px-3 py-2 rounded-md border text-sm"
-              style={{
-                backgroundColor: 'var(--bg-secondary)',
-                borderColor: 'var(--border-color)',
-                color: 'var(--text-primary)',
-              }}
-            />
-            <PrimaryButton
-              onClick={handleFetchFromUrl}
-              disabled={isFetching || !sourceUrl.trim()}
-              className="flex items-center gap-2 flex-shrink-0"
+        {/* From a link (disabled in NAS local mode to avoid remote URL fetching) */}
+        {!IS_LOCAL_MODE && (
+          <div className="mb-4">
+            <label
+              htmlFor="yaml-source-url"
+              className="block text-sm font-medium mb-2"
+              style={{ color: 'var(--text-primary)' }}
             >
-              {isFetching ? (
-                <>
-                  <div className="w-4 h-4 border-2 border-white border-t-transparent rounded-full animate-spin" />
-                  {t('yamlImport.fetching')}
-                </>
-              ) : (
-                <>
-                  <Download size={16} />
-                  {t('yamlImport.fetch')}
-                </>
-              )}
-            </PrimaryButton>
-          </div>
+              {t('yamlImport.fromUrl')}
+            </label>
+            <div className="flex gap-2">
+              <input
+                id="yaml-source-url"
+                type="text"
+                value={sourceUrl}
+                onChange={(e) => {
+                  setSourceUrl(e.target.value);
+                  setResult(null);
+                }}
+                placeholder={t('yamlImport.urlPlaceholder')}
+                className="flex-1 min-w-0 px-3 py-2 rounded-md border text-sm"
+                style={{
+                  backgroundColor: 'var(--bg-secondary)',
+                  borderColor: 'var(--border-color)',
+                  color: 'var(--text-primary)',
+                }}
+              />
+              <PrimaryButton
+                onClick={handleFetchFromUrl}
+                disabled={isFetching || !sourceUrl.trim()}
+                className="flex items-center gap-2 flex-shrink-0"
+              >
+                {isFetching ? (
+                  <>
+                    <div className="w-4 h-4 border-2 border-white border-t-transparent rounded-full animate-spin" />
+                    {t('yamlImport.fetching')}
+                  </>
+                ) : (
+                  <>
+                    <Download size={16} />
+                    {t('yamlImport.fetch')}
+                  </>
+                )}
+              </PrimaryButton>
+            </div>
 
-          {/* Where the request is made from */}
-          {!IS_LOCAL_MODE && (
+            {/* Where the request is made from */}
             <div className="flex items-start justify-between gap-4 mt-3">
               <div>
                 <p className="text-sm font-medium" style={{ color: 'var(--text-primary)' }}>
@@ -275,8 +276,8 @@ export function YAMLImportModal({ isOpen, onClose }: YAMLImportModalProps) {
                 aria-label={t('remoteFetch.viaServer')}
               />
             </div>
-          )}
-        </div>
+          </div>
+        )}
 
         {/* YAML Content Textarea */}
         <div className="mb-4">

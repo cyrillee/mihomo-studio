@@ -20,6 +20,7 @@ import { getAvailableProtocols } from '../../schemas/modules/proxies';
 import { ProxyCard } from './ProxyCard';
 import { ProxyEditModal } from './ProxyEditModal';
 import { ImportModal } from './ImportModal';
+import { IS_LOCAL_MODE } from '../../config/mode';
 import { SubscriptionModal } from './SubscriptionModal';
 import {
   DndContext,
@@ -148,17 +149,19 @@ export function ProxyList() {
           <Upload size={16} />
           {t('proxy.import')}
         </motion.button>
-        <motion.button
-          onClick={() => setIsSubscriptionModalOpen(true)}
-          className="flex items-center gap-2 px-4 py-2 rounded-md text-sm font-medium text-white"
-          style={{ backgroundColor: 'var(--accent)' }}
-          whileHover={{ scale: 1.03, opacity: 0.92 }}
-          whileTap={{ scale: 0.97 }}
-          transition={{ duration: anim.DURATION.fast, ease: anim.EASE_OUT }}
-        >
-          <Download size={16} />
-          {t('proxy.subscription')}
-        </motion.button>
+        {!IS_LOCAL_MODE && (
+          <motion.button
+            onClick={() => setIsSubscriptionModalOpen(true)}
+            className="flex items-center gap-2 px-4 py-2 rounded-md text-sm font-medium text-white"
+            style={{ backgroundColor: 'var(--accent)' }}
+            whileHover={{ scale: 1.03, opacity: 0.92 }}
+            whileTap={{ scale: 0.97 }}
+            transition={{ duration: anim.DURATION.fast, ease: anim.EASE_OUT }}
+          >
+            <Download size={16} />
+            {t('proxy.subscription')}
+          </motion.button>
+        )}
       </div>
 
       {renameWarnings.length > 0 && (
@@ -308,11 +311,13 @@ export function ProxyList() {
         onClose={() => setIsImportModalOpen(false)}
       />
 
-      {/* Subscription Modal */}
-      <SubscriptionModal
-        isOpen={isSubscriptionModalOpen}
-        onClose={() => setIsSubscriptionModalOpen(false)}
-      />
+      {/* Subscription Modal (disabled in NAS local mode to avoid remote URL fetching) */}
+      {!IS_LOCAL_MODE && (
+        <SubscriptionModal
+          isOpen={isSubscriptionModalOpen}
+          onClose={() => setIsSubscriptionModalOpen(false)}
+        />
+      )}
 
       <ConfirmDialog
         isOpen={pendingDelete !== null}

@@ -1,4 +1,5 @@
 import { useMemo, useState } from 'react';
+import '../../lib/monaco';
 import { Editor } from '@monaco-editor/react';
 import { Check, Copy, Download } from 'lucide-react';
 import { useTranslation } from 'react-i18next';

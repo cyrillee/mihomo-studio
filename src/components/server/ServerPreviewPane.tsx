@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import { motion } from 'motion/react';
 import { useTranslation } from 'react-i18next';
+import '../../lib/monaco';
 import Editor from '@monaco-editor/react';
 import { useUIStore } from '../../store/uiStore';
 import { useServerExporter } from '../../hooks/useServerExporter';

@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"strings"
@@ -197,6 +198,7 @@ func TestAuthProtectsPagesAssetsAndAPI(t *testing.T) {
 	// 5. Wrong password rejected
 	badLogin := httptest.NewRequest(http.MethodPost, "http://nas.local:8080/api/v1/local-auth/login", strings.NewReader(`{"password":"wrong"}`))
 	badLogin.Header.Set("Content-Type", "application/json")
+	badLogin.Header.Set("Origin", "http://nas.local:8080")
 	badLogin.RemoteAddr = "192.168.1.60:1234"
 	w = httptest.NewRecorder()
 	h.ServeHTTP(w, badLogin)
@@ -691,15 +693,211 @@ func TestHistoryEndpointsAuthIsolationValidationAndRetention(t *testing.T) {
 
 func TestSafeNextPathPreventsOpenRedirect(t *testing.T) {
 	cases := map[string]string{
-		"":                      "/",
-		"https://evil.example":  "/",
-		"//evil.example/path":   "/",
-		"/login":                "/",
-		"/client-config-editor": "/client-config-editor",
+		"":                              "/",
+		"https://evil.example":          "/",
+		"//evil.example/path":           "/",
+		"/\t/evil.example":              "/",
+		"/\n/evil.example":              "/",
+		"/\r/evil.example":              "/",
+		"/\x00/evil.example":            "/",
+		"/\\evil.example":               "/",
+		"/login":                        "/",
+		"/login?next=/":                 "/",
+		"/client-config-editor":         "/client-config-editor",
+		"/client-config-editor?loadRev=1": "/client-config-editor?loadRev=1",
 	}
 	for in, want := range cases {
 		if got := auth.SafeNextPath(in); got != want {
 			t.Errorf("SafeNextPath(%q) = %q, want %q", in, got, want)
 		}
+	}
+}
+
+func TestSecurityHardeningAuthCSRFProxyRevocationAndLogs(t *testing.T) {
+	runner := &fakeRunner{
+		version: "Mihomo Meta v1.19.35 linux amd64",
+		result:  mihomo.Result{Valid: true, ExitCode: 0, Diagnostics: []mihomo.Diagnostic{}},
+	}
+	rig := newTestRig(t, runner, "", "https://sub.example.test:8443")
+	rig.cfg.TrustedProxies = []netip.Prefix{netip.MustParsePrefix("172.30.240.1/32")}
+	rig.cfg.LoginRatePerMin = 3
+	// Rebuild handlers with updated TrustedProxies and LoginRatePerMin.
+	rig.admin = New(rig.cfg, runner, rig.store, rig.logger)
+	rig.sub = NewSubscription(rig.cfg, rig.store, rig.logger)
+
+	// 1. Login page emits per-request CSP nonce matching the script tag.
+	loginPageReq := httptest.NewRequest(http.MethodGet, "http://nas.local:8080/login", nil)
+	w1 := httptest.NewRecorder()
+	rig.admin.ServeHTTP(w1, loginPageReq)
+	csp1 := w1.Header().Get("Content-Security-Policy")
+	if !strings.Contains(csp1, "script-src 'nonce-") || strings.Contains(csp1, "cdn.jsdelivr.net") {
+		t.Fatalf("unexpected /login CSP: %q", csp1)
+	}
+	w2 := httptest.NewRecorder()
+	rig.admin.ServeHTTP(w2, httptest.NewRequest(http.MethodGet, "http://nas.local:8080/login", nil))
+	if w1.Header().Get("Content-Security-Policy") == w2.Header().Get("Content-Security-Policy") {
+		t.Fatal("expected distinct per-request CSP nonces on /login")
+	}
+
+	// 2. Untrusted peer spoofing X-Forwarded-Proto: https MUST NOT get Secure=true cookie
+	//    and MUST NOT bypass rate limiting via spoofed X-Forwarded-For.
+	spoofBody := `{"password":"nas-secret-password-999"}`
+	spoofReq := httptest.NewRequest(http.MethodPost, "http://nas.local:8080/api/v1/local-auth/login", strings.NewReader(spoofBody))
+	spoofReq.RemoteAddr = "192.168.1.99:40001"
+	spoofReq.Header.Set("Content-Type", "application/json")
+	spoofReq.Header.Set("Origin", "http://nas.local:8080")
+	spoofReq.Header.Set("X-Forwarded-Proto", "https")
+	spoofReq.Header.Set("X-Forwarded-For", "198.51.100.1")
+	w := httptest.NewRecorder()
+	rig.admin.ServeHTTP(w, spoofReq)
+	if w.Code != http.StatusOK {
+		t.Fatalf("direct HTTP login failed: status=%d body=%s", w.Code, w.Body.String())
+	}
+	for _, c := range w.Result().Cookies() {
+		if c.Name == auth.CookieName && c.Secure {
+			t.Fatal("untrusted peer spoofed X-Forwarded-Proto and obtained Secure=true cookie")
+		}
+	}
+
+	// 3. Trusted reverse proxy with X-Forwarded-Proto: https, http sets Secure=true cookie
+	//    and rejects HTTP Origin downgrade on verified HTTPS requests.
+	downgradeReq := httptest.NewRequest(http.MethodPost, "http://nas.example.test/api/v1/local-auth/login", strings.NewReader(spoofBody))
+	downgradeReq.RemoteAddr = "172.30.240.1:50001"
+	downgradeReq.Header.Set("Content-Type", "application/json")
+	downgradeReq.Header.Set("Origin", "http://nas.example.test")
+	downgradeReq.Header.Set("X-Forwarded-Proto", "https, http")
+	downgradeReq.Header.Set("X-Forwarded-For", "203.0.113.10")
+	w = httptest.NewRecorder()
+	rig.admin.ServeHTTP(w, downgradeReq)
+	if w.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for HTTP Origin on verified HTTPS proxy request, got %d", w.Code)
+	}
+
+	proxyLoginReq := httptest.NewRequest(http.MethodPost, "http://nas.example.test/api/v1/local-auth/login", strings.NewReader(spoofBody))
+	proxyLoginReq.RemoteAddr = "172.30.240.1:50002"
+	proxyLoginReq.Header.Set("Content-Type", "application/json")
+	proxyLoginReq.Header.Set("Origin", "https://nas.example.test")
+	proxyLoginReq.Header.Set("Sec-Fetch-Site", "same-origin")
+	proxyLoginReq.Header.Set("X-Forwarded-Proto", "https, http")
+	proxyLoginReq.Header.Set("X-Forwarded-For", "203.0.113.10")
+	w = httptest.NewRecorder()
+	rig.admin.ServeHTTP(w, proxyLoginReq)
+	if w.Code != http.StatusOK {
+		t.Fatalf("trusted HTTPS proxy login failed: status=%d body=%s", w.Code, w.Body.String())
+	}
+	var httpsCookie *http.Cookie
+	for _, c := range w.Result().Cookies() {
+		if c.Name == auth.CookieName {
+			httpsCookie = c
+		}
+	}
+	if httpsCookie == nil || !httpsCookie.Secure || !httpsCookie.HttpOnly || httpsCookie.SameSite != http.SameSiteLaxMode {
+		t.Fatalf("trusted HTTPS proxy cookie attributes invalid: %+v", httpsCookie)
+	}
+
+	// 4. Authenticated SPA response carries strict script-src 'self' CSP without unsafe-inline.
+	spaReq := httptest.NewRequest(http.MethodGet, "http://nas.example.test/", nil)
+	spaReq.AddCookie(httpsCookie)
+	w = httptest.NewRecorder()
+	rig.admin.ServeHTTP(w, spaReq)
+	if w.Code != http.StatusOK {
+		t.Fatalf("authenticated SPA status=%d, want 200", w.Code)
+	}
+	spaCSP := w.Header().Get("Content-Security-Policy")
+	if !strings.Contains(spaCSP, "script-src 'self'") || strings.Contains(spaCSP, "script-src 'self' 'unsafe-inline'") {
+		t.Fatalf("unexpected SPA CSP: %q", spaCSP)
+	}
+
+	// 5. Missing Origin/Referer AND bad Sec-Fetch-Site MUST be rejected (403); non-JSON Content-Type rejected (415).
+	noOriginReq := httptest.NewRequest(http.MethodPost, "http://nas.local:8080/api/v1/local-sub/rotate", nil)
+	noOriginReq.AddCookie(httpsCookie)
+	w = httptest.NewRecorder()
+	rig.admin.ServeHTTP(w, noOriginReq)
+	if w.Code != http.StatusForbidden {
+		t.Fatalf("POST without Origin/Referer status=%d, want 403", w.Code)
+	}
+
+	sameSiteReq := httptest.NewRequest(http.MethodPost, "http://nas.local:8080/api/v1/local-sub/rotate", nil)
+	sameSiteReq.AddCookie(httpsCookie)
+	sameSiteReq.Header.Set("Origin", "http://nas.local:8080")
+	sameSiteReq.Header.Set("Sec-Fetch-Site", "same-site")
+	w = httptest.NewRecorder()
+	rig.admin.ServeHTTP(w, sameSiteReq)
+	if w.Code != http.StatusForbidden {
+		t.Fatalf("Sec-Fetch-Site: same-site status=%d, want 403", w.Code)
+	}
+
+	badCTReq := httptest.NewRequest(http.MethodPost, "http://nas.local:8080/api/v1/mihomo/validate", strings.NewReader(`{"config":"mode: rule\n"}`))
+	badCTReq.AddCookie(httpsCookie)
+	badCTReq.Header.Set("Origin", "http://nas.local:8080")
+	badCTReq.Header.Set("Content-Type", "text/plain")
+	w = httptest.NewRecorder()
+	rig.admin.ServeHTTP(w, badCTReq)
+	if w.Code != http.StatusUnsupportedMediaType {
+		t.Fatalf("non-JSON Content-Type on validate status=%d, want 415", w.Code)
+	}
+
+	// 6. Unauthenticated logout MUST NOT revoke active admin session; authenticated logout MUST revoke it server-side.
+	unauthOut := httptest.NewRequest(http.MethodPost, "http://nas.local:8080/api/v1/local-auth/logout", nil)
+	unauthOut.Header.Set("Origin", "http://nas.local:8080")
+	w = httptest.NewRecorder()
+	rig.admin.ServeHTTP(w, unauthOut)
+	if w.Code != http.StatusOK {
+		t.Fatalf("unauth logout status=%d", w.Code)
+	}
+	stillValid := httptest.NewRequest(http.MethodGet, "http://nas.local:8080/api/v1/local-sub", nil)
+	stillValid.AddCookie(httpsCookie)
+	w = httptest.NewRecorder()
+	rig.admin.ServeHTTP(w, stillValid)
+	if w.Code != http.StatusOK {
+		t.Fatalf("unauthenticated logout unexpectedly revoked active session: status=%d", w.Code)
+	}
+
+	authOut := httptest.NewRequest(http.MethodPost, "http://nas.local:8080/api/v1/local-auth/logout", nil)
+	authOut.AddCookie(httpsCookie)
+	authOut.Header.Set("Origin", "http://nas.local:8080")
+	w = httptest.NewRecorder()
+	rig.admin.ServeHTTP(w, authOut)
+	if w.Code != http.StatusOK {
+		t.Fatalf("auth logout status=%d", w.Code)
+	}
+	// Replaying the old cookie after logout MUST be rejected with 401.
+	replayReq := httptest.NewRequest(http.MethodGet, "http://nas.local:8080/api/v1/local-sub", nil)
+	replayReq.AddCookie(httpsCookie)
+	w = httptest.NewRecorder()
+	rig.admin.ServeHTTP(w, replayReq)
+	if w.Code != http.StatusUnauthorized {
+		t.Fatalf("replayed cookie after logout status=%d, want 401", w.Code)
+	}
+
+	// 7. Per-IP login rate limit enforces 429 even when untrusted peer varies X-Forwarded-For.
+	for i := 0; i < 4; i++ {
+		lr := httptest.NewRequest(http.MethodPost, "http://nas.local:8080/api/v1/local-auth/login", strings.NewReader(`{"password":"bad"}`))
+		lr.RemoteAddr = "192.168.1.200:5555"
+		lr.Header.Set("Content-Type", "application/json")
+		lr.Header.Set("Origin", "http://nas.local:8080")
+		lr.Header.Set("X-Forwarded-For", "198.51.100."+string(rune('1'+i)))
+		w = httptest.NewRecorder()
+		rig.admin.ServeHTTP(w, lr)
+		if i == 3 && w.Code != http.StatusTooManyRequests {
+			t.Fatalf("expected 429 on 4th login attempt from untrusted peer spoofing XFF, got %d", w.Code)
+		}
+	}
+
+	// 8. Subscription listener MUST redact malformed paths (//sub/<tok>, /Sub/<tok>) and emit sandbox CSP.
+	fakeTok := "SENSITIVE_MALFORMED_PATH_TOKEN_ABC123"
+	for _, badPath := range []string{"//sub/" + fakeTok, "/Sub/" + fakeTok, "/other/" + fakeTok} {
+		sr := httptest.NewRequest(http.MethodGet, "http://sub.local:8081"+badPath, nil)
+		sw := httptest.NewRecorder()
+		rig.sub.ServeHTTP(sw, sr)
+		if sw.Code != http.StatusNotFound {
+			t.Fatalf("malformed sub path %q status=%d, want 404", badPath, sw.Code)
+		}
+		if sw.Header().Get("Content-Security-Policy") != "default-src 'none'; sandbox" {
+			t.Fatalf("unexpected subscription CSP: %q", sw.Header().Get("Content-Security-Policy"))
+		}
+	}
+	if strings.Contains(rig.logBuf.String(), fakeTok) {
+		t.Fatalf("subscription listener logs leaked token from malformed path:\n%s", rig.logBuf.String())
 	}
 }

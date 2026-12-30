@@ -1,15 +1,16 @@
 import { useEffect, useRef, useState } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
-import { RotateCw, MonitorSmartphone, Server, Waypoints, LogOut, ShieldCheck } from 'lucide-react';
+import { RotateCw, MonitorSmartphone, Server, Waypoints, ShieldCheck } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import type { ConfigSummary } from '../api';
-import { fetchMihomoVersion, formatMihomoVersion, logoutLocalSession } from '../api/mihomo';
+import { fetchMihomoVersion, formatMihomoVersion } from '../api/mihomo';
 import * as anim from '../animation/tokens';
 import { IS_LOCAL_MODE } from '../config/mode';
 import { AccountMenu } from '../components/cloud/AccountMenu';
 import { ErrorNote } from '../components/cloud/ErrorNote';
 import { SubscriptionLinksModal } from '../components/cloud/SubscriptionLinksModal';
 import { LanguageSwitcher } from '../components/common/LanguageSwitcher';
+import { LocalLogoutButton } from '../components/common/LocalLogoutButton';
 import { ThemeSwitcher } from '../components/common/ThemeSwitcher';
 import { ConfigCard } from '../components/home/ConfigCard';
 import { NewConfigCard } from '../components/home/NewConfigCard';
@@ -123,19 +124,7 @@ export function HomePage() {
         <div className="flex items-center gap-3">
           {IS_LOCAL_MODE ? (
             <>
-              <motion.button
-                type="button"
-                onClick={() => void logoutLocalSession()}
-                className="flex items-center gap-1.5 px-3 py-2 rounded-md text-sm font-medium"
-                style={{ backgroundColor: 'var(--bg-tertiary)', color: 'var(--text-primary)' }}
-                whileHover={{ scale: 1.03, opacity: 0.9 }}
-                whileTap={{ scale: 0.97 }}
-                transition={{ duration: anim.DURATION.fast, ease: anim.EASE_OUT }}
-                title={t('nas.signOutTitle')}
-              >
-                <LogOut size={15} />
-                <span className="hidden sm:inline">{t('auth.signOut')}</span>
-              </motion.button>
+              <LocalLogoutButton />
               <div
                 className="w-px h-6"
                 style={{ backgroundColor: 'var(--border-color)' }}

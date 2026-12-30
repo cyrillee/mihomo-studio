@@ -6,6 +6,10 @@
   "nas": {
     "subtitle": "NAS Local Visual Editor & Real Mihomo Kernel Validation",
     "signOutTitle": "Sign out of this local access session",
+    "signOutConfirmTitle": "Sign Out",
+    "signOutConfirmMessage": "Signing out immediately revokes your active session cookie on the server. You will need to sign in again to edit or publish configs.",
+    "signOutClearDraftsLabel": "Also clear local config drafts in this browser",
+    "signOutClearDraftsHint": "Recommended on shared or work computers. Leave unchecked to keep your browser drafts; published NAS configs and subscription links are unaffected.",
     "localModeTitle": "NAS Local Mode (No Database / Browser Local Drafts)",
     "localModeIntro": "Drafts are auto-saved in your browser with full YAML import/export, multi-source HTTP proxy-providers, and unknown field preservation. Use Kernel Validate to run real mihomo -t verification, or Publish to atomically serve validated YAML on the isolated subscription port for OpenClash / Stash.",
     "publish": {
@@ -2496,6 +2500,7 @@
     "signInForServer": "Sign in to fetch through the server.",
     "error": {
       "fetchFailed": "Failed to fetch (Status: {{status}})",
+      "disabledInLocalMode": "Remote URL fetching is disabled in NAS local mode. Use local file upload or clipboard paste instead.",
       "unreachable": "Could not reach that server. It may not allow browser requests — try \"Fetch via server\".",
       "serverUnreachable": "Could not reach the config server",
       "serverFetch": "The server could not fetch this URL",

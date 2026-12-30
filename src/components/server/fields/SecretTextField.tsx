@@ -9,6 +9,7 @@ import {
 import type { ServerFieldDef } from '../../../schemas/listeners/dsl';
 import { getNestedValue } from '../../../core/ir';
 import { createRealityKeypair } from '../../../api/realityKeys';
+import { IS_LOCAL_MODE } from '../../../config/mode';
 import { generateRealityKeypair } from '../../../core/shared/generators/reality';
 import { ConfirmDialog } from '../../common/ConfirmDialog';
 import { FieldShell, serverInputClass, serverInputStyle } from './FieldShell';
@@ -96,13 +97,19 @@ export function SecretTextField({ def, value, onChange, values }: SecretTextFiel
         // subscription rendering. Offline or before the service ships the
         // endpoint, the same pair is produced locally — X25519 is X25519.
         let pair;
-        try {
-          pair = await createRealityKeypair();
-          setGeneratedLocally(false);
-        } catch {
+        if (IS_LOCAL_MODE) {
           const local = generateRealityKeypair();
           pair = { privateKey: local.privateKey, publicKey: local.publicKey };
           setGeneratedLocally(true);
+        } else {
+          try {
+            pair = await createRealityKeypair();
+            setGeneratedLocally(false);
+          } catch {
+            const local = generateRealityKeypair();
+            pair = { privateKey: local.privateKey, publicKey: local.publicKey };
+            setGeneratedLocally(true);
+          }
         }
         onChange(pair.privateKey);
         setRevealed(true);

@@ -6,6 +6,7 @@
 // error that would suggest something is broken.
 
 import { API_BASE_URL } from './client';
+import { IS_LOCAL_MODE } from '../config/mode';
 
 export interface MihomoDiagnostic {
   line?: number;
@@ -29,6 +30,9 @@ export type ValidateOutcome =
   | { kind: 'error'; message: string };
 
 function authHeaders(): HeadersInit {
+  // NAS local mode authenticates strictly via same-origin HttpOnly cookie;
+  // never read legacy cloud bearer tokens from localStorage.
+  if (IS_LOCAL_MODE) return {};
   // Same persisted key the auth store uses — read directly rather than
   // importing the store, for the same no-cycle reason client.ts documents.
   let token: string | null = null;
