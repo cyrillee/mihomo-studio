@@ -94,6 +94,9 @@ func run() error {
 	}
 
 	// Never log NAS_AUTH_PASSWORD, NAS_SESSION_SECRET, or any subscription token.
+	if len(cfg.AuthPassword) < 12 {
+		logger.Warn("NAS_AUTH_PASSWORD is shorter than 12 characters; consider using a stronger random password")
+	}
 	st := store.Status()
 	logger.Info("nas server starting",
 		slog.String("admin_port", cfg.Port),

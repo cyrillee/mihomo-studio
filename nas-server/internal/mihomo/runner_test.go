@@ -214,3 +214,93 @@ exit 0
 		}
 	}
 }
+
+func TestPreflightYAMLAndIncompleteGeodataGuard(t *testing.T) {
+	// Normal Mihomo config with anchors, merges, wildcards, and regex filters must pass preflight.
+	normal := []byte(`
+p: &p { type: http, interval: 3600 }
+proxy-providers:
+  a:
+    <<: *p
+    url: https://example.test/sub
+proxy-groups:
+  - name: Auto
+    type: url-test
+    filter: "(?i)HK|SG|.*"
+rules:
+  - DOMAIN-WILDCARD,*.example.com,DIRECT
+  - GEOSITE,cn,DIRECT
+  - GEOIP,CN,DIRECT,no-resolve
+  - MATCH,Auto
+`)
+	if err := preflightYAML(normal); err != nil {
+		t.Fatalf("normal Mihomo YAML rejected by preflight: %v", err)
+	}
+
+	// NUL bytes must be rejected before invoking mihomo.
+	if err := preflightYAML([]byte("mode: rule\x00\n")); !errors.Is(err, ErrUnsafeYAML) {
+		t.Fatalf("expected ErrUnsafeYAML for NUL byte, got %v", err)
+	}
+
+	// Pathological YAML alias bomb must be rejected before invoking mihomo.
+	var bomb strings.Builder
+	bomb.WriteString("a: &a [x, x]\n")
+	bomb.WriteString("b:\n")
+	for i := 0; i < 2100; i++ {
+		bomb.WriteString("  - *a\n")
+	}
+	if err := preflightYAML([]byte(bomb.String())); !errors.Is(err, ErrUnsafeYAML) {
+		t.Fatalf("expected ErrUnsafeYAML for alias bomb, got %v", err)
+	}
+
+	// Incomplete geodata directory must fail closed so mihomo -t cannot fall back to geox-url downloads.
+	dir := t.TempDir()
+	incompleteGeo := filepath.Join(dir, "geo")
+	if err := os.MkdirAll(incompleteGeo, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(incompleteGeo, "country.mmdb"), []byte("stub"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	stub := filepath.Join(dir, "mihomo")
+	if err := os.WriteFile(stub, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	r := NewExecRunner(stub, incompleteGeo, 5*time.Second, 1)
+	if _, err := r.Validate(context.Background(), []byte("mode: rule\n")); err == nil || !strings.Contains(err.Error(), "incomplete geodata") {
+		t.Fatalf("expected incomplete geodata error, got %v", err)
+	}
+
+	// Zero-byte geodata file must also be rejected as incomplete.
+	emptyGeo := filepath.Join(dir, "geo-empty")
+	if err := os.MkdirAll(emptyGeo, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"country.mmdb", "geoip.dat", "geosite.dat"} {
+		if err := os.WriteFile(filepath.Join(emptyGeo, name), []byte("stub"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(emptyGeo, "ASN.mmdb"), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	rEmpty := NewExecRunner(stub, emptyGeo, 5*time.Second, 1)
+	if _, err := rEmpty.Validate(context.Background(), []byte("mode: rule\n")); err == nil || !strings.Contains(err.Error(), "incomplete geodata") {
+		t.Fatalf("expected incomplete geodata error for empty ASN.mmdb, got %v", err)
+	}
+
+	// Capitalized Linux filenames from a read-only user mount (matching mihomo v1.19.35 EqualFold lookup) must stage cleanly.
+	capGeo := filepath.Join(dir, "geo-cap")
+	if err := os.MkdirAll(capGeo, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"Country.mmdb", "GeoIP.dat", "GeoSite.dat", "ASN.mmdb"} {
+		if err := os.WriteFile(filepath.Join(capGeo, name), []byte("stub"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	rCap := NewExecRunner(stub, capGeo, 5*time.Second, 1)
+	if res, err := rCap.Validate(context.Background(), []byte("mode: rule\n")); err != nil || !res.Valid {
+		t.Fatalf("expected capitalized canonical geodata mount to validate, res=%+v err=%v", res, err)
+	}
+}

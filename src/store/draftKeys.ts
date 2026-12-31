@@ -205,6 +205,30 @@ export function clearConfigDrafts(): void {
   }
 }
 
+// Removes every local editor draft (client and server) from browser storage.
+// Invoked only when the user explicitly opts in during NAS local-mode sign-out
+// on a shared device; never called automatically so normal persistence is intact.
+export function clearAllLocalDrafts(): void {
+  const store = storage();
+  if (store) {
+    for (const slot of storedSlots()) {
+      dropSlot(slot);
+    }
+    store.removeItem(LEGACY_IR_KEY);
+    store.removeItem(LEGACY_META_KEY);
+    store.removeItem('mihomo-server-draft');
+    store.removeItem('mihomo-server-cloud-meta');
+  }
+  try {
+    if (typeof window !== 'undefined') {
+      window.sessionStorage.removeItem(TAB_KEY);
+    }
+  } catch {
+    // Ignore storage restriction errors.
+  }
+  cachedTabId = null;
+}
+
 // Moves the single pre-slot document into the slot it belongs to, once.
 //
 // Somebody upgrading has a document in the old keys, and for a signed-out user

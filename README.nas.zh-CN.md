@@ -75,7 +75,7 @@ NAS_AUTH_PASSWORD=请替换为高强度随机密码
 # 【可选】若希望同时校验用户名，取消注释
 # NAS_AUTH_USERNAME=admin
 
-# 【可选】固定会话签名密钥（建议 32 位以上随机字符串），重启容器无需重新登录
+# 【可选】自定义会话签名密钥（建议 32 位以上随机字符串）；为防止已退出会话在重启后复活，每次容器启动会生成独立随机世代，重启后管理端需重新登录（订阅链接与 /data 数据不受影响）
 # NAS_SESSION_SECRET=请替换为随机长字符串
 
 # 【推荐】OpenClash / Stash 实际访问的反向代理 HTTPS 域名与外部端口（以下仅为占位示例，请替换为你的真实反代地址）
@@ -144,7 +144,7 @@ docker compose -f docker-compose.nas.yml up -d
 |---|---|---|---|
 | `NAS_AUTH_PASSWORD` | **必填** | 无（为空拒绝启动） | 管理端同源页面与 API 的本地访问密码 |
 | `NAS_AUTH_USERNAME` | 可选 | 空（仅密码登录） | 设置后登录页需同时输入用户名和密码 |
-| `NAS_SESSION_SECRET` | 可选 | 启动随机生成 32 字节 | 会话 Cookie HMAC-SHA256 签名密钥 |
+| `NAS_SESSION_SECRET` | 可选 | 启动随机生成 32 字节 | 会话 Cookie HMAC-SHA256 签名密钥（为防已注销会话重启复活，每次启动生成独立随机世代，重启后需重新登录；不影响订阅令牌与 `/data`） |
 | `NAS_SESSION_TTL` | 可选 | `24h` | 登录会话有效期 |
 | `NAS_COOKIE_SECURE` | 可选 | `auto` | Cookie `Secure` 标志：`auto` / `true` / `false` |
 | `NAS_ADMIN_BIND` | 可选（Compose） | `127.0.0.1` | 宿主机管理端口绑定地址（局域网直连时显式改为内网 IP） |

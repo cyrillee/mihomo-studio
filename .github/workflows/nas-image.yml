@@ -84,10 +84,10 @@ jobs:
           node-version: "22"
           cache: npm
 
-      - name: Setup Go 1.24
+      - name: Setup Go 1.27
         uses: actions/setup-go@v5
         with:
-          go-version: "1.24"
+          go-version: "1.27"
 
       - name: Install frontend dependencies & run Vitest suite
         run: |

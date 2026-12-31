@@ -2,6 +2,7 @@ import { useTranslation } from 'react-i18next';
 import { useUIStore } from '../store/uiStore';
 import { useAuthStore } from '../store/authStore';
 import { ApiError, fetchRemoteDocument } from '../api';
+import { IS_LOCAL_MODE } from '../config/mode';
 
 // Reading a document from a URL the user typed, from wherever the switch says.
 //
@@ -26,13 +27,16 @@ export function useRemoteFetch(): RemoteFetch {
   const setViaServer = useUIStore((state) => state.setSubscriptionFetchViaServer);
   const authStatus = useAuthStore((state) => state.status);
 
-  const canUseServer = authStatus === 'authenticated';
+  const canUseServer = !IS_LOCAL_MODE && authStatus === 'authenticated';
   // The preference outlives the session that could act on it — it is persisted,
   // and signing out does not clear it. Reporting it as-is would leave the switch
   // showing on while every fetch went to the server and came back 401.
   const viaServer = preference && canUseServer;
 
   const download = async (url: string, signal?: AbortSignal): Promise<string> => {
+    if (IS_LOCAL_MODE) {
+      throw new Error(t('remoteFetch.error.disabledInLocalMode'));
+    }
     if (viaServer) {
       const document = await fetchRemoteDocument(url, signal);
       return document.content;

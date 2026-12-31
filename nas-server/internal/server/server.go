@@ -39,18 +39,23 @@ type errorDetail struct {
 // Server holds shared dependencies for both the Admin HTTP listener and the
 // isolated Subscription-Only HTTP listener.
 type Server struct {
-	cfg             *config.Config
-	logger          *slog.Logger
-	auth            *auth.Manager
-	runner          mihomo.Runner
-	store           *substore.Store
-	loginLimiter    *ratelimit.Limiter
-	validateLimiter *ratelimit.Limiter
-	subLimiter      *ratelimit.Limiter
-	staticDir       string
+	cfg                *config.Config
+	logger             *slog.Logger
+	auth               *auth.Manager
+	runner             mihomo.Runner
+	store              *substore.Store
+	loginLimiter       *ratelimit.Limiter
+	globalLoginLimiter *ratelimit.Limiter
+	validateLimiter    *ratelimit.Limiter
+	subLimiter         *ratelimit.Limiter
+	staticDir          string
 }
 
 func newServer(cfg *config.Config, runner mihomo.Runner, store *substore.Store, logger *slog.Logger) *Server {
+	globalLoginLimit := cfg.LoginRatePerMin * 3
+	if globalLoginLimit < 30 {
+		globalLoginLimit = 30
+	}
 	return &Server{
 		cfg:    cfg,
 		logger: logger,
@@ -61,12 +66,13 @@ func newServer(cfg *config.Config, runner mihomo.Runner, store *substore.Store, 
 			cfg.SessionTTL,
 			cfg.CookieSecure,
 		),
-		runner:          runner,
-		store:           store,
-		loginLimiter:    ratelimit.New(cfg.LoginRatePerMin, time.Minute),
-		validateLimiter: ratelimit.New(cfg.ValidateRatePerMin, time.Minute),
-		subLimiter:      ratelimit.New(cfg.SubRatePerMin, time.Minute),
-		staticDir:       cfg.StaticDir,
+		runner:             runner,
+		store:              store,
+		loginLimiter:       ratelimit.New(cfg.LoginRatePerMin, time.Minute),
+		globalLoginLimiter: ratelimit.New(globalLoginLimit, time.Minute),
+		validateLimiter:    ratelimit.New(cfg.ValidateRatePerMin, time.Minute),
+		subLimiter:         ratelimit.New(cfg.SubRatePerMin, time.Minute),
+		staticDir:          cfg.StaticDir,
 	}
 }
 
@@ -136,8 +142,14 @@ func (sr *statusRecorder) Write(p []byte) (int, error) {
 	return n, err
 }
 
-func redactLogPath(p string) string {
-	if strings.HasPrefix(p, "/sub/") {
+func redactLogPath(listenerName, p string) string {
+	if listenerName == "subscription" {
+		if strings.HasPrefix(p, "/sub/") {
+			return "/sub/<redacted>"
+		}
+		return "<redacted>"
+	}
+	if strings.Contains(strings.ToLower(p), "/sub/") {
 		return "/sub/<redacted>"
 	}
 	return p
@@ -168,7 +180,7 @@ func (s *Server) withMiddleware(listenerName string, next http.Handler) http.Han
 				slog.String("listener", listenerName),
 				slog.String("request_id", reqID),
 				slog.String("method", r.Method),
-				slog.String("path", redactLogPath(r.URL.Path)),
+				slog.String("path", redactLogPath(listenerName, r.URL.Path)),
 				slog.Int("status", sr.status),
 				slog.Int("bytes", sr.bytes),
 				slog.Int64("duration_ms", time.Since(start).Milliseconds()),
@@ -185,8 +197,11 @@ func setSecurityHeaders(w http.ResponseWriter, listenerName string) {
 	w.Header().Set("X-Frame-Options", "DENY")
 	if listenerName == "subscription" {
 		w.Header().Set("Referrer-Policy", "no-referrer")
+		w.Header().Set("Content-Security-Policy", "default-src 'none'; sandbox")
 	} else {
 		w.Header().Set("Referrer-Policy", "strict-origin-when-cross-origin")
+		w.Header().Set("Content-Security-Policy",
+			"default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; font-src 'self' data:; img-src 'self' data:; connect-src 'self'; worker-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'")
 	}
 }
 
@@ -231,11 +246,17 @@ func (s *Server) handleAuthLogin(w http.ResponseWriter, r *http.Request) {
 		writeError(w, reqID, http.StatusMethodNotAllowed, "method_not_allowed", "method not allowed")
 		return
 	}
-	if !auth.IsSameOrigin(r) {
+	isHTTPS := s.isHTTPSRequest(r)
+	if !auth.IsSameOrigin(r, isHTTPS) {
 		writeError(w, reqID, http.StatusForbidden, "forbidden", "cross-origin request rejected")
 		return
 	}
 	if allowed, retryAfter := s.loginLimiter.Allow(s.clientIP(r)); !allowed {
+		w.Header().Set("Retry-After", strconv.Itoa(int(retryAfter.Seconds())))
+		writeError(w, reqID, http.StatusTooManyRequests, "rate_limited", "too many login attempts")
+		return
+	}
+	if allowed, retryAfter := s.globalLoginLimiter.Allow("global"); !allowed {
 		w.Header().Set("Retry-After", strconv.Itoa(int(retryAfter.Seconds())))
 		writeError(w, reqID, http.StatusTooManyRequests, "rate_limited", "too many login attempts")
 		return
@@ -264,7 +285,7 @@ func (s *Server) handleAuthLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	cookie, err := s.auth.IssueCookie(r)
+	cookie, err := s.auth.IssueCookie(isHTTPS)
 	if err != nil {
 		writeError(w, reqID, http.StatusInternalServerError, "internal_error", "failed to create session")
 		return
@@ -289,11 +310,17 @@ func (s *Server) handleAuthLogout(w http.ResponseWriter, r *http.Request) {
 		writeError(w, reqID, http.StatusMethodNotAllowed, "method_not_allowed", "method not allowed")
 		return
 	}
-	if !auth.IsSameOrigin(r) {
+	isHTTPS := s.isHTTPSRequest(r)
+	if !auth.IsSameOrigin(r, isHTTPS) {
 		writeError(w, reqID, http.StatusForbidden, "forbidden", "cross-origin request rejected")
 		return
 	}
-	http.SetCookie(w, s.auth.ClearCookie(r))
+	// Only revoke server-side sessions when the caller presents a valid session
+	// so unauthenticated requests cannot force-logout an active administrator.
+	if s.auth.IsAuthenticated(r) {
+		s.auth.RevokeAllSessions()
+	}
+	http.SetCookie(w, s.auth.ClearCookie(isHTTPS))
 	w.Header().Set("Cache-Control", "no-store")
 	writeJSON(w, http.StatusOK, map[string]any{"authenticated": false})
 }
@@ -306,7 +333,7 @@ func (s *Server) requireAPIAuth(next http.HandlerFunc) http.HandlerFunc {
 			writeError(w, reqID, http.StatusUnauthorized, "unauthorized", "authentication required")
 			return
 		}
-		if r.Method != http.MethodGet && r.Method != http.MethodHead && !auth.IsSameOrigin(r) {
+		if r.Method != http.MethodGet && r.Method != http.MethodHead && !auth.IsSameOrigin(r, s.isHTTPSRequest(r)) {
 			writeError(w, reqID, http.StatusForbidden, "forbidden", "cross-origin request rejected")
 			return
 		}
@@ -325,6 +352,11 @@ func (s *Server) decodeConfigBody(w http.ResponseWriter, r *http.Request, reqID 
 }
 
 func (s *Server) decodePublishBody(w http.ResponseWriter, r *http.Request, reqID string) ([]byte, string, bool) {
+	ct := strings.ToLower(strings.TrimSpace(r.Header.Get("Content-Type")))
+	if !strings.HasPrefix(ct, "application/json") {
+		writeError(w, reqID, http.StatusUnsupportedMediaType, "unsupported_media_type", "Content-Type must be application/json")
+		return nil, "", false
+	}
 	r.Body = http.MaxBytesReader(w, r.Body, s.cfg.ValidateMaxBytes)
 	var req validateRequest
 	dec := json.NewDecoder(r.Body)
@@ -794,13 +826,51 @@ func (s *Server) serveIndexHTML(w http.ResponseWriter, r *http.Request) {
 	http.ServeFile(w, r, indexPath)
 }
 
-func (s *Server) clientIP(r *http.Request) string {
+func remotePeerAddr(r *http.Request) (netip.Addr, string, bool) {
 	host, _, err := net.SplitHostPort(r.RemoteAddr)
 	if err != nil {
 		host = r.RemoteAddr
 	}
-	remoteAddr, err := netip.ParseAddr(strings.TrimSpace(host))
+	host = strings.TrimSpace(host)
+	addr, err := netip.ParseAddr(host)
 	if err != nil {
+		return netip.Addr{}, host, false
+	}
+	return addr, host, true
+}
+
+func (s *Server) isTrustedPeer(r *http.Request) bool {
+	if len(s.cfg.TrustedProxies) == 0 {
+		return false
+	}
+	addr, _, ok := remotePeerAddr(r)
+	if !ok {
+		return false
+	}
+	return isTrusted(addr, s.cfg.TrustedProxies)
+}
+
+// isHTTPSRequest returns true when the request arrived over direct TLS or via a
+// configured TrustedProxy forwarding X-Forwarded-Proto: https. Untrusted peers
+// cannot spoof X-Forwarded-Proto.
+func (s *Server) isHTTPSRequest(r *http.Request) bool {
+	if r.TLS != nil {
+		return true
+	}
+	if !s.isTrustedPeer(r) {
+		return false
+	}
+	xfp := strings.TrimSpace(r.Header.Get("X-Forwarded-Proto"))
+	if xfp == "" {
+		return false
+	}
+	first, _, _ := strings.Cut(xfp, ",")
+	return strings.EqualFold(strings.TrimSpace(first), "https")
+}
+
+func (s *Server) clientIP(r *http.Request) string {
+	remoteAddr, host, ok := remotePeerAddr(r)
+	if !ok {
 		return host
 	}
 	if len(s.cfg.TrustedProxies) > 0 && isTrusted(remoteAddr, s.cfg.TrustedProxies) {

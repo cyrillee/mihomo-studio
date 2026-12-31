@@ -6,17 +6,22 @@ import (
 	"time"
 )
 
-const maxKeys = 50_000
+const (
+	maxKeys              = 50_000
+	defaultSweepCooldown = 5 * time.Second
+)
 
 // Limiter implements a bounded in-memory token bucket keyed by client IP.
 type Limiter struct {
-	mu        sync.Mutex
-	buckets   map[string]*bucket
-	rate      float64
-	burst     float64
-	idle      time.Duration
-	lastSweep time.Time
-	now       func() time.Time
+	mu            sync.Mutex
+	buckets       map[string]*bucket
+	rate          float64
+	burst         float64
+	idle          time.Duration
+	sweepCooldown time.Duration
+	lastSweep     time.Time
+	sweepCount    uint64
+	now           func() time.Time
 }
 
 type bucket struct {
@@ -31,12 +36,17 @@ func New(limit int, window time.Duration) *Limiter {
 	if window <= 0 {
 		window = time.Minute
 	}
+	cooldown := defaultSweepCooldown
+	if window < cooldown {
+		cooldown = window
+	}
 	return &Limiter{
-		buckets: make(map[string]*bucket),
-		rate:    float64(limit) / window.Seconds(),
-		burst:   float64(limit),
-		idle:    window,
-		now:     time.Now,
+		buckets:       make(map[string]*bucket),
+		rate:          float64(limit) / window.Seconds(),
+		burst:         float64(limit),
+		idle:          window,
+		sweepCooldown: cooldown,
+		now:           time.Now,
 	}
 }
 
@@ -49,10 +59,20 @@ func (l *Limiter) Allow(key string) (bool, time.Duration) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 
-	l.sweep(now)
+	if now.Sub(l.lastSweep) >= l.idle {
+		l.sweepIdleLocked(now)
+	}
 
 	b, ok := l.buckets[key]
 	if !ok {
+		if len(l.buckets) >= maxKeys && now.Sub(l.lastSweep) >= l.sweepCooldown {
+			l.sweepIdleLocked(now)
+		}
+		if len(l.buckets) >= maxKeys {
+			// Table is still saturated with active keys: fail closed in O(1) for unseen
+			// keys instead of rescanning all 50k buckets on every request or wiping the map.
+			return false, l.idle
+		}
 		b = &bucket{tokens: l.burst, last: now}
 		l.buckets[key] = b
 	} else {
@@ -69,17 +89,12 @@ func (l *Limiter) Allow(key string) (bool, time.Duration) {
 	return false, wait.Round(time.Second) + time.Second
 }
 
-func (l *Limiter) sweep(now time.Time) {
-	if len(l.buckets) <= maxKeys && now.Sub(l.lastSweep) < l.idle {
-		return
-	}
+func (l *Limiter) sweepIdleLocked(now time.Time) {
 	l.lastSweep = now
+	l.sweepCount++
 	for key, b := range l.buckets {
 		if now.Sub(b.last) >= l.idle {
 			delete(l.buckets, key)
 		}
-	}
-	if len(l.buckets) > maxKeys {
-		l.buckets = make(map[string]*bucket)
 	}
 }

@@ -39,7 +39,7 @@ ENV VITE_API_BASE_URL="" \
 RUN npm run build
 
 # ---- Stage 2: Build Zero-Dependency Static Go NAS Server -------------------
-FROM --platform=$BUILDPLATFORM golang:1.24-alpine AS server-build
+FROM --platform=$BUILDPLATFORM golang:1.27-alpine AS server-build
 
 WORKDIR /src/nas-server
 

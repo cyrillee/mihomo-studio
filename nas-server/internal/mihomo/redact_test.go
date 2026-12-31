@@ -33,3 +33,20 @@ func TestSanitizeOutputRedactsSecretsAndTempPaths(t *testing.T) {
 		t.Errorf("expected REDACTED marker in sanitized output: %s", got)
 	}
 }
+
+func TestSanitizeOutputRedactsExpandedSecretKeys(t *testing.T) {
+	raw := `preshared-key: WG_PSK_SECRET_01, auth_str: HY1_AUTH_SECRET_02, obfs_password: HY2_OBFS_SECRET_03, short-id: REALITY_SID_04, PrivateKey=GO_STRUCT_PRIVKEY_05, url=https://airport.example.test/getsub/OPAQUE_TOKEN_9999`
+	got := SanitizeOutput(raw, "")
+	for _, secret := range []string{
+		"WG_PSK_SECRET_01",
+		"HY1_AUTH_SECRET_02",
+		"HY2_OBFS_SECRET_03",
+		"REALITY_SID_04",
+		"GO_STRUCT_PRIVKEY_05",
+		"OPAQUE_TOKEN_9999",
+	} {
+		if strings.Contains(got, secret) {
+			t.Errorf("sanitized output leaked %q:\n%s", secret, got)
+		}
+	}
+}

@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 import { motion } from 'motion/react';
 import { Copy, Download, Check, FileUp, UploadCloud } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
+import '../../lib/monaco';
 import Editor from '@monaco-editor/react';
 import { IconSwap } from '../../animation/IconSwap';
 import { Select } from '../common/Select';

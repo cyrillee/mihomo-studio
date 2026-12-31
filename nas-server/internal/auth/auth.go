@@ -2,6 +2,7 @@ package auth
 
 import (
 	"crypto/hmac"
+	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/base64"
@@ -10,6 +11,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -17,6 +19,8 @@ const CookieName = "mihomo_nas_session"
 
 // Manager handles same-origin local password authentication and signed session cookies.
 type Manager struct {
+	mu           sync.RWMutex
+	gen          string
 	usernameHash [32]byte
 	hasUsername  bool
 	passwordHash [32]byte
@@ -29,10 +33,20 @@ type Manager struct {
 type sessionPayload struct {
 	Sub string `json:"sub"`
 	Exp int64  `json:"exp"`
+	Gen string `json:"gen"`
+}
+
+func randomGeneration() string {
+	var b [16]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		panic("auth: failed to generate random session generation: " + err.Error())
+	}
+	return base64.RawURLEncoding.EncodeToString(b[:])
 }
 
 func NewManager(username, password string, secret []byte, ttl time.Duration, cookieSecure string) *Manager {
 	m := &Manager{
+		gen:          randomGeneration(),
 		hasUsername:  username != "",
 		passwordHash: sha256.Sum256([]byte(password)),
 		secret:       append([]byte(nil), secret...),
@@ -64,12 +78,33 @@ func (m *Manager) VerifyCredentials(username, password string) bool {
 	return userMatch && passMatch
 }
 
+// RevokeAllSessions rotates the in-memory random session generation so any
+// previously issued session cookies are rejected immediately server-side.
+// Because every NewManager initializes a fresh 128-bit random generation,
+// revoked cookies can never resurrect after a process restart even when
+// NAS_SESSION_SECRET is fixed.
+func (m *Manager) RevokeAllSessions() {
+	next := randomGeneration()
+	m.mu.Lock()
+	m.gen = next
+	m.mu.Unlock()
+}
+
+func (m *Manager) currentGen() string {
+	m.mu.RLock()
+	g := m.gen
+	m.mu.RUnlock()
+	return g
+}
+
 // IssueCookie creates a signed HttpOnly SameSite=Lax session cookie.
-func (m *Manager) IssueCookie(r *http.Request) (*http.Cookie, error) {
+// isHTTPS should only be true for direct TLS or a trusted reverse proxy reporting HTTPS.
+func (m *Manager) IssueCookie(isHTTPS bool) (*http.Cookie, error) {
 	exp := m.now().Add(m.ttl)
 	payloadBytes, err := json.Marshal(sessionPayload{
 		Sub: "nas-local",
 		Exp: exp.Unix(),
+		Gen: m.currentGen(),
 	})
 	if err != nil {
 		return nil, err
@@ -86,12 +121,12 @@ func (m *Manager) IssueCookie(r *http.Request) (*http.Cookie, error) {
 		MaxAge:   int(m.ttl.Seconds()),
 		HttpOnly: true,
 		SameSite: http.SameSiteLaxMode,
-		Secure:   m.shouldSetSecure(r),
+		Secure:   m.shouldSetSecure(isHTTPS),
 	}, nil
 }
 
 // ClearCookie returns an expired cookie that clears the browser session.
-func (m *Manager) ClearCookie(r *http.Request) *http.Cookie {
+func (m *Manager) ClearCookie(isHTTPS bool) *http.Cookie {
 	return &http.Cookie{
 		Name:     CookieName,
 		Value:    "",
@@ -100,11 +135,11 @@ func (m *Manager) ClearCookie(r *http.Request) *http.Cookie {
 		MaxAge:   -1,
 		HttpOnly: true,
 		SameSite: http.SameSiteLaxMode,
-		Secure:   m.shouldSetSecure(r),
+		Secure:   m.shouldSetSecure(isHTTPS),
 	}
 }
 
-// IsAuthenticated validates the request's session cookie.
+// IsAuthenticated validates the request's session cookie, including the active random session generation.
 func (m *Manager) IsAuthenticated(r *http.Request) bool {
 	cookie, err := r.Cookie(CookieName)
 	if err != nil || cookie.Value == "" {
@@ -133,36 +168,63 @@ func (m *Manager) IsAuthenticated(r *http.Request) bool {
 	if payload.Sub != "nas-local" {
 		return false
 	}
+	curGen := m.currentGen()
+	if payload.Gen == "" || len(payload.Gen) != len(curGen) || subtle.ConstantTimeCompare([]byte(payload.Gen), []byte(curGen)) != 1 {
+		return false
+	}
 	return m.now().Unix() < payload.Exp
 }
 
-// IsSameOrigin verifies that if Origin or Referer is sent on a state-changing
-// request, its host matches the request Host header (defending against CSRF).
-func IsSameOrigin(r *http.Request) bool {
-	if origin := strings.TrimSpace(r.Header.Get("Origin")); origin != "" {
-		u, err := url.Parse(origin)
+// IsSameOrigin enforces fail-closed CSRF protection on state-changing requests.
+// It checks Sec-Fetch-Site (when sent by browsers), requires Origin or Referer
+// to match r.Host, and enforces HTTPS scheme when the request is verified HTTPS.
+func IsSameOrigin(r *http.Request, isHTTPS bool) bool {
+	if sfs := strings.TrimSpace(r.Header.Get("Sec-Fetch-Site")); sfs != "" {
+		if !strings.EqualFold(sfs, "same-origin") {
+			return false
+		}
+	}
+
+	checkURL := func(raw string) bool {
+		u, err := url.Parse(raw)
 		if err != nil || u.Host == "" {
 			return false
 		}
+		if !strings.EqualFold(u.Scheme, "http") && !strings.EqualFold(u.Scheme, "https") {
+			return false
+		}
+		if isHTTPS && !strings.EqualFold(u.Scheme, "https") {
+			return false
+		}
 		return strings.EqualFold(u.Host, r.Host)
+	}
+
+	if origin := strings.TrimSpace(r.Header.Get("Origin")); origin != "" {
+		return checkURL(origin)
 	}
 	if referer := strings.TrimSpace(r.Header.Get("Referer")); referer != "" {
-		u, err := url.Parse(referer)
-		if err != nil || u.Host == "" {
-			return false
-		}
-		return strings.EqualFold(u.Host, r.Host)
+		return checkURL(referer)
 	}
-	return true
+	return false
 }
 
-// SafeNextPath prevents open redirects by only allowing relative local paths.
+// SafeNextPath prevents open redirects by only allowing clean relative local paths
+// free of control characters (including tabs/newlines), backslashes, or host components.
 func SafeNextPath(raw string) string {
 	raw = strings.TrimSpace(raw)
-	if raw == "" || !strings.HasPrefix(raw, "/") || strings.HasPrefix(raw, "//") || strings.ContainsAny(raw, "\r\n\\") {
+	if raw == "" || !strings.HasPrefix(raw, "/") || strings.HasPrefix(raw, "//") {
 		return "/"
 	}
-	if raw == "/login" || strings.HasPrefix(raw, "/login?") {
+	for _, r := range raw {
+		if r < 0x20 || r == 0x7f || r == '\\' {
+			return "/"
+		}
+	}
+	u, err := url.Parse(raw)
+	if err != nil || u.Scheme != "" || u.Host != "" || !strings.HasPrefix(u.Path, "/") || strings.HasPrefix(u.Path, "//") {
+		return "/"
+	}
+	if u.Path == "/login" {
 		return "/"
 	}
 	return raw
@@ -174,14 +236,14 @@ func (m *Manager) sign(data string) []byte {
 	return mac.Sum(nil)
 }
 
-func (m *Manager) shouldSetSecure(r *http.Request) bool {
+func (m *Manager) shouldSetSecure(isHTTPS bool) bool {
 	switch m.cookieSecure {
 	case "true":
 		return true
 	case "false":
 		return false
 	default:
-		return r.TLS != nil || strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https")
+		return isHTTPS
 	}
 }
 
@@ -321,7 +383,7 @@ var loginPageTmpl = template.Must(template.New("login").Parse(`<!DOCTYPE html>
     </form>
     <p class="foot">凭据通过容器环境变量配置，配置草稿仅保存在当前浏览器本地。本容器仅提供配置编辑与 <code>mihomo -t</code> 语法校验，不运行代理服务。</p>
   </main>
-  <script>
+  <script nonce="{{.CSPNonce}}">
     (function () {
       var form = document.getElementById('login-form');
       var err = document.getElementById('err');
@@ -368,19 +430,34 @@ var loginPageTmpl = template.Must(template.New("login").Parse(`<!DOCTYPE html>
 </html>
 `))
 
-// RenderLoginPage writes the self-contained login HTML page.
+func generateCSPNonce() string {
+	var b [16]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return ""
+	}
+	return base64.RawStdEncoding.EncodeToString(b[:])
+}
+
+// RenderLoginPage writes the self-contained login HTML page with a per-request CSP nonce.
 func (m *Manager) RenderLoginPage(w http.ResponseWriter, r *http.Request) {
 	if m.IsAuthenticated(r) {
 		http.Redirect(w, r, SafeNextPath(r.URL.Query().Get("next")), http.StatusFound)
 		return
 	}
+	nonce := generateCSPNonce()
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
+	if nonce != "" {
+		w.Header().Set("Content-Security-Policy",
+			"default-src 'self'; script-src 'nonce-"+nonce+"'; style-src 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'")
+	}
 	_ = loginPageTmpl.Execute(w, struct {
 		UsernameRequired bool
 		Next             string
+		CSPNonce         string
 	}{
 		UsernameRequired: m.hasUsername,
 		Next:             SafeNextPath(r.URL.Query().Get("next")),
+		CSPNonce:         nonce,
 	})
 }

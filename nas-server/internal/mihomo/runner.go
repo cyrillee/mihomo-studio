@@ -11,6 +11,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -37,7 +38,57 @@ var (
 	ErrBinaryMissing = errors.New("mihomo binary not found")
 	// ErrBusy indicates all concurrent validation slots are currently in use.
 	ErrBusy = errors.New("validation concurrency limit reached")
+	// ErrUnsafeYAML indicates submitted YAML failed pre-execution safety checks (e.g. NUL bytes or excessive alias expansion).
+	ErrUnsafeYAML = errors.New("submitted YAML failed pre-validation safety check")
 )
+
+const (
+	maxYAMLAnchors = 200
+	maxYAMLAliases = 2000
+)
+
+var (
+	yamlAnchorRe = regexp.MustCompile(`(?:^|[\s:\[{,-])&([A-Za-z0-9_-]+)`)
+	yamlAliasRe  = regexp.MustCompile(`(?:^|[\s:\[{,-])\*([A-Za-z0-9_-]+)(?:$|[\s,\]\}])`)
+)
+
+// preflightYAML is a lightweight heuristic pre-check that rejects NUL bytes and
+// high-volume YAML anchor/alias counts before spawning the mihomo subprocess,
+// while preserving normal Mihomo configs (standard anchors/merges, wildcards,
+// and regex filters). It is NOT a full YAML parser and cannot block all crafted
+// exponential alias bombs on its own; defense in depth also relies on request
+// body caps, validation concurrency limits, timeouts, process-group kill, and
+// container mem_limit.
+func preflightYAML(config []byte) error {
+	if bytes.IndexByte(config, 0) >= 0 {
+		return fmt.Errorf("%w: NUL bytes are not allowed in YAML", ErrUnsafeYAML)
+	}
+	// Fast path: without any YAML anchor definition, alias expansion bombs cannot occur.
+	if bytes.IndexByte(config, '&') < 0 {
+		return nil
+	}
+	anchors := 0
+	aliases := 0
+	for _, rawLine := range strings.Split(string(config), "\n") {
+		trimmed := strings.TrimSpace(rawLine)
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+			continue
+		}
+		if strings.ContainsRune(trimmed, '&') {
+			anchors += len(yamlAnchorRe.FindAllStringIndex(trimmed, -1))
+			if anchors > maxYAMLAnchors {
+				return fmt.Errorf("%w: too many YAML anchors (limit %d)", ErrUnsafeYAML, maxYAMLAnchors)
+			}
+		}
+		if anchors > 0 && strings.ContainsRune(trimmed, '*') {
+			aliases += len(yamlAliasRe.FindAllStringIndex(trimmed, -1))
+			if aliases > maxYAMLAliases {
+				return fmt.Errorf("%w: too many YAML alias references (limit %d)", ErrUnsafeYAML, maxYAMLAliases)
+			}
+		}
+	}
+	return nil
+}
 
 // Runner executes real mihomo binary checks.
 type Runner interface {
@@ -152,17 +203,24 @@ func (r *ExecRunner) release() {
 	<-r.sem
 }
 
-// stageGeodata symlinks pre-baked geodata files (country.mmdb, geoip.dat,
-// geosite.dat, ASN.mmdb, etc.) into the isolated per-run working directory so
-// `mihomo -t` never tries to download them over the network.
-func stageGeodata(geodataDir, workDir string) {
+// stageGeodata symlinks pre-baked or user-mounted read-only geodata files
+// (country.mmdb/geoip.db/geoip.metadb, geoip.dat, geosite.dat, ASN.mmdb,
+// matched case-insensitively like mihomo v1.19.35's constant/path.go) into
+// the isolated per-run working directory.
+// When geodataDir is configured, it verifies all 4 required files exist as
+// non-empty regular files so missing/empty mounts fail closed instead of
+// silently falling back to outbound geox-url downloads. Note: this checks
+// presence and non-zero size only — it does not parse/verify binary geodata
+// integrity or impose OS-level network egress isolation.
+func stageGeodata(geodataDir, workDir string) error {
 	if strings.TrimSpace(geodataDir) == "" {
-		return
+		return nil
 	}
 	entries, err := os.ReadDir(geodataDir)
 	if err != nil {
-		return
+		return fmt.Errorf("read geodata dir: %w", err)
 	}
+	var hasMMDB, hasGeoIP, hasGeoSite, hasASN bool
 	for _, entry := range entries {
 		if entry.IsDir() {
 			continue
@@ -173,13 +231,34 @@ func stageGeodata(geodataDir, workDir string) {
 			continue
 		}
 		src := filepath.Join(geodataDir, name)
+		info, err := os.Stat(src)
+		if err != nil || !info.Mode().IsRegular() || info.Size() == 0 {
+			continue
+		}
 		dst := filepath.Join(workDir, name)
-		_ = os.Symlink(src, dst)
+		if err := os.Symlink(src, dst); err != nil {
+			return fmt.Errorf("stage geodata %q: %w", name, err)
+		}
+		switch {
+		case strings.EqualFold(name, "country.mmdb") || strings.EqualFold(name, "geoip.db") || strings.EqualFold(name, "geoip.metadb"):
+			hasMMDB = true
+		case strings.EqualFold(name, "geoip.dat"):
+			hasGeoIP = true
+		case strings.EqualFold(name, "geosite.dat"):
+			hasGeoSite = true
+		case strings.EqualFold(name, "ASN.mmdb"):
+			hasASN = true
+		}
 	}
+	if !hasMMDB || !hasGeoIP || !hasGeoSite || !hasASN {
+		return fmt.Errorf("incomplete geodata directory: required country.mmdb, geoip.dat, geosite.dat, and ASN.mmdb must all be present and non-empty")
+	}
+	return nil
 }
 
 // minimalEnv returns a stripped environment so server secrets (NAS_AUTH_PASSWORD,
-// NAS_SESSION_SECRET, NAS_DATA_DIR, etc.) are never exposed to the mihomo subprocess.
+// NAS_SESSION_SECRET, NAS_DATA_DIR, SAFE_PATHS, CLASH_*, etc.) are never exposed
+// to the mihomo subprocess.
 func minimalEnv(workDir string) []string {
 	return []string{
 		"HOME=" + workDir,
@@ -192,6 +271,16 @@ func runCommand(ctx context.Context, workDir, binaryPath string, args ...string)
 	cmd := exec.CommandContext(ctx, binaryPath, args...)
 	cmd.Dir = workDir
 	cmd.Env = minimalEnv(workDir)
+	// Place child in its own process group so timeout/cancellation cleanly terminates
+	// the entire process group without leaving orphan processes behind.
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Cancel = func() error {
+		if cmd.Process != nil {
+			return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+		}
+		return nil
+	}
+	cmd.WaitDelay = 2 * time.Second
 
 	outBuf := newLimitedBuffer(maxOutputBytes)
 	errBuf := newLimitedBuffer(maxOutputBytes)
@@ -221,6 +310,17 @@ func runCommand(ctx context.Context, workDir, binaryPath string, args ...string)
 func (r *ExecRunner) Validate(ctx context.Context, config []byte) (Result, error) {
 	start := r.now()
 
+	if err := preflightYAML(config); err != nil {
+		return Result{
+			Valid:      false,
+			ExitCode:   1,
+			DurationMs: r.now().Sub(start).Milliseconds(),
+			Diagnostics: []Diagnostic{
+				{Severity: "error", Message: err.Error()},
+			},
+		}, nil
+	}
+
 	binary, err := resolveBinary(r.binaryPath)
 	if err != nil {
 		return Result{}, err
@@ -238,7 +338,9 @@ func (r *ExecRunner) Validate(ctx context.Context, config []byte) (Result, error
 	_ = os.Chmod(dir, 0o700)
 	defer func() { _ = os.RemoveAll(dir) }()
 
-	stageGeodata(r.geodataDir, dir)
+	if err := stageGeodata(r.geodataDir, dir); err != nil {
+		return Result{}, err
+	}
 
 	path := filepath.Join(dir, "config.yaml")
 	if err := os.WriteFile(path, config, 0o600); err != nil {
